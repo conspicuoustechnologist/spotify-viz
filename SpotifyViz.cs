@@ -1,0 +1,958 @@
+// Winamp-style spectrum analyzer that listens only to Spotify (WASAPI process loopback).
+// Drawing is in Gl.cs, song info in Track.cs. Needs Windows 10 2004+. Build with build.cmd (uses the compiler that ships with Windows).
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows.Forms;
+
+[ComImport, Guid("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IAudioClient {
+    [PreserveSig] int Initialize(int shareMode, uint flags, long duration, long period, IntPtr format, IntPtr session);
+    [PreserveSig] int GetBufferSize(out uint frames);
+    [PreserveSig] int GetStreamLatency(out long latency);
+    [PreserveSig] int GetCurrentPadding(out uint frames);
+    [PreserveSig] int IsFormatSupported(int shareMode, IntPtr format, IntPtr closest);
+    [PreserveSig] int GetMixFormat(out IntPtr format);
+    [PreserveSig] int GetDevicePeriod(out long def, out long min);
+    [PreserveSig] int Start();
+    [PreserveSig] int Stop();
+    [PreserveSig] int Reset();
+    [PreserveSig] int SetEventHandle(IntPtr handle);
+    [PreserveSig] int GetService(ref Guid iid, [MarshalAs(UnmanagedType.IUnknown)] out object service);
+}
+
+[ComImport, Guid("C8ADBD64-E71E-48a0-A4DE-185C395CD317"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IAudioCaptureClient {
+    [PreserveSig] int GetBuffer(out IntPtr data, out uint frames, out uint flags, out ulong devicePos, out ulong qpc);
+    [PreserveSig] int ReleaseBuffer(uint frames);
+    [PreserveSig] int GetNextPacketSize(out uint frames);
+}
+
+[ComImport, Guid("72A22D78-CDE4-431D-B8CC-843A71199B6D"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IActivateOperation {
+    void GetActivateResult(out int hr, [MarshalAs(UnmanagedType.IUnknown)] out object result);
+}
+
+[ComImport, Guid("41D949AB-9862-444A-80F6-C261334DA5EB"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IActivateHandler { void ActivateCompleted(IActivateOperation op); }
+
+// Marker interface: Windows refuses the callback unless it is free-threaded.
+[ComImport, Guid("94EA2B94-E9CC-49E0-C0FF-EE64CA8F5B90"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IAgileObject { }
+
+[ComVisible(true), ClassInterface(ClassInterfaceType.None)]
+class ActivateHandler : IActivateHandler, IAgileObject {
+    public readonly ManualResetEvent Done = new ManualResetEvent(false);
+    public int Hr = -1;
+    public object Result;
+    public void ActivateCompleted(IActivateOperation op) {
+        try { op.GetActivateResult(out Hr, out Result); }
+        finally { Done.Set(); }
+    }
+}
+
+class SpotifyCapture {
+    public const int Rate = 44100;
+    [DllImport("Mmdevapi.dll", CharSet = CharSet.Unicode, PreserveSig = true)]
+    static extern int ActivateAudioInterfaceAsync(string path, ref Guid iid, IntPtr prms, IActivateHandler handler, out IActivateOperation op);
+
+    readonly float[] ring = new float[16384];
+    int pos;
+    readonly object gate = new object();
+    readonly int forcedPid;
+    public volatile string Status = "starting";
+    public volatile bool Connected;
+
+    public SpotifyCapture(int pid) {
+        forcedPid = pid;
+        var t = new Thread(Loop);
+        t.IsBackground = true;
+        t.SetApartmentState(ApartmentState.MTA);
+        t.Start();
+    }
+
+    // Copies the newest samples, oldest first.
+    public void Latest(float[] dest) {
+        lock (gate)
+            for (int i = 0; i < dest.Length; i++)
+                dest[i] = ring[(pos - dest.Length + i + ring.Length) % ring.Length];
+    }
+
+    // Spotify runs several processes; the oldest is the root, and we capture its whole tree.
+    Process FindTarget() {
+        if (forcedPid != 0) return Process.GetProcessById(forcedPid);
+        Process best = null;
+        foreach (var p in Process.GetProcessesByName("Spotify"))
+            if (best == null || p.StartTime < best.StartTime) best = p;
+        return best;
+    }
+
+    void Loop() {
+        while (true) {
+            try {
+                var p = FindTarget();
+                if (p == null) Status = "Spotify isn't running";
+                else Capture(p);
+            } catch (Exception e) { Status = e.Message; }
+            Connected = false;
+            lock (gate) Array.Clear(ring, 0, ring.Length);
+            Thread.Sleep(2000);
+        }
+    }
+
+    static void Check(int hr, string what) {
+        if (hr < 0) throw new Exception(what + " failed: 0x" + hr.ToString("X8"));
+    }
+
+    static IAudioClient Activate(int pid) {
+        IntPtr blob = Marshal.AllocHGlobal(12), prop = Marshal.AllocHGlobal(24);
+        try {
+            Marshal.WriteInt32(blob, 0, 1);    // process loopback
+            Marshal.WriteInt32(blob, 4, pid);
+            Marshal.WriteInt32(blob, 8, 0);    // include the process tree
+            for (int i = 0; i < 24; i += 8) Marshal.WriteInt64(prop, i, 0);
+            Marshal.WriteInt16(prop, 0, 65);   // VT_BLOB
+            Marshal.WriteInt32(prop, 8, 12);
+            Marshal.WriteIntPtr(prop, 16, blob);
+            var iid = typeof(IAudioClient).GUID;
+            var handler = new ActivateHandler();
+            IActivateOperation op;
+            Check(ActivateAudioInterfaceAsync("VAD\\Process_Loopback", ref iid, prop, handler, out op), "Activate");
+            if (!handler.Done.WaitOne(5000)) throw new Exception("Activate timed out");
+            Check(handler.Hr, "Activate result");
+            GC.KeepAlive(op);
+            return (IAudioClient)handler.Result;
+        } finally { Marshal.FreeHGlobal(prop); Marshal.FreeHGlobal(blob); }
+    }
+
+    void Capture(Process target) {
+        IAudioClient client = Activate(target.Id);
+        IAudioCaptureClient cap = null;
+        IntPtr fmt = Marshal.AllocHGlobal(18);
+        try {
+            using (var ready = new AutoResetEvent(false)) {
+                Marshal.WriteInt16(fmt, 0, 1);         // PCM
+                Marshal.WriteInt16(fmt, 2, 2);         // stereo
+                Marshal.WriteInt32(fmt, 4, Rate);
+                Marshal.WriteInt32(fmt, 8, Rate * 4);
+                Marshal.WriteInt16(fmt, 12, 4);
+                Marshal.WriteInt16(fmt, 14, 16);
+                Marshal.WriteInt16(fmt, 16, 0);
+                // loopback | event callback | auto-convert | default-quality resampler
+                Check(client.Initialize(0, 0x88060000u, 200000, 0, fmt, IntPtr.Zero), "Initialize");
+                Check(client.SetEventHandle(ready.SafeWaitHandle.DangerousGetHandle()), "SetEventHandle");
+                var iid = typeof(IAudioCaptureClient).GUID;
+                object svc;
+                Check(client.GetService(ref iid, out svc), "GetService");
+                cap = (IAudioCaptureClient)svc;
+                Check(client.Start(), "Start");
+                Status = "listening to " + target.ProcessName + " pid " + target.Id;
+                Connected = true;
+                var buf = new short[0];
+                while (!target.HasExited) {
+                    if (!ready.WaitOne(100)) {         // nothing playing: feed silence so bars drop
+                        lock (gate) for (int i = 0; i < Rate / 10; i++) Push(0);
+                        continue;
+                    }
+                    uint n;
+                    while (true) {
+                        Check(cap.GetNextPacketSize(out n), "GetNextPacketSize");
+                        if (n == 0) break;
+                        IntPtr data; uint flags; ulong a, b;
+                        Check(cap.GetBuffer(out data, out n, out flags, out a, out b), "GetBuffer");
+                        int count = (int)n * 2;
+                        bool silent = (flags & 2) != 0;
+                        if (buf.Length < count) buf = new short[count];
+                        if (!silent) Marshal.Copy(data, buf, 0, count);
+                        Check(cap.ReleaseBuffer(n), "ReleaseBuffer");
+                        lock (gate)
+                            for (int i = 0; i < count; i += 2)
+                                Push(silent ? 0f : (buf[i] + buf[i + 1]) / 65536f);
+                    }
+                }
+                client.Stop();
+            }
+        } finally {
+            Marshal.FreeHGlobal(fmt);
+            if (cap != null) Marshal.ReleaseComObject(cap);
+            Marshal.ReleaseComObject(client);
+        }
+    }
+
+    void Push(float v) { ring[pos] = v; pos = (pos + 1) % ring.Length; }
+}
+
+class Spectrum {
+    readonly int n;
+    readonly float[] samples;
+    readonly double[] window, re, im, cos, sin;
+    public readonly double[] Mag;
+
+    // fall = samples from the window's peak to the newest sample. Keeping it short on the
+    // long window gives finer bass detail without the bars lagging behind the beat.
+    public Spectrum(int size, int fall) {
+        n = size;
+        samples = new float[n]; window = new double[n]; re = new double[n]; im = new double[n];
+        cos = new double[n / 2]; sin = new double[n / 2]; Mag = new double[n / 2];
+        int rise = n - fall;
+        for (int i = 0; i < n; i++)
+            window[i] = i < rise ? 0.5 - 0.5 * Math.Cos(Math.PI * i / rise)
+                                 : 0.5 + 0.5 * Math.Cos(Math.PI * (i - rise) / fall);
+        for (int i = 0; i < n / 2; i++) {
+            cos[i] = Math.Cos(-2 * Math.PI * i / n);
+            sin[i] = Math.Sin(-2 * Math.PI * i / n);
+        }
+    }
+
+    public void Update(SpotifyCapture cap) {
+        cap.Latest(samples);
+        for (int i = 0; i < n; i++) { re[i] = samples[i] * window[i]; im[i] = 0; }
+        Fft();
+        for (int i = 0; i < n / 2; i++) Mag[i] = Math.Sqrt(re[i] * re[i] + im[i] * im[i]) * 4 / n;
+    }
+
+    // Loudest point between two frequencies, in dB.
+    public double Band(double f0, double f1) {
+        double x0 = f0 * n / SpotifyCapture.Rate, x1 = f1 * n / SpotifyCapture.Rate;
+        double m = Math.Max(At(x0), At((x0 + x1) / 2));
+        for (int i = (int)Math.Ceiling(x0); i < x1 && i < n / 2; i++) m = Math.Max(m, Mag[i]);
+        return 20 * Math.Log10(m + 1e-9);
+    }
+
+    double At(double x) {
+        int i = Math.Min((int)x, n / 2 - 2);
+        double f = Math.Min(1, x - i);
+        return Mag[i] * (1 - f) + Mag[i + 1] * f;
+    }
+
+    void Fft() {
+        for (int i = 1, j = 0; i < n; i++) {
+            int bit = n >> 1;
+            for (; (j & bit) != 0; bit >>= 1) j ^= bit;
+            j ^= bit;
+            if (i < j) { double t = re[i]; re[i] = re[j]; re[j] = t; }
+        }
+        for (int len = 2; len <= n; len <<= 1)
+            for (int k = 0; k < len / 2; k++) {
+                double wr = cos[k * (n / len)], wi = sin[k * (n / len)];
+                for (int i = k; i < n; i += len) {
+                    int j = i + len / 2;
+                    double xr = re[j] * wr - im[j] * wi, xi = re[j] * wi + im[j] * wr;
+                    re[j] = re[i] - xr; im[j] = im[i] - xi;
+                    re[i] += xr; im[i] += xi;
+                }
+            }
+    }
+}
+
+class Analyzer {
+    readonly Spectrum fast = new Spectrum(2048, 1024), fine = new Spectrum(8192, 1024);
+    double reference = -30;
+
+    // Fills levels with 0..1 per band.
+    public void Run(SpotifyCapture cap, double[] levels) {
+        fast.Update(cap);
+        // More bars need finer bass detail; the small 19-bar view doesn't use it.
+        double detail = Math.Min(1, (levels.Length - 19) / 20.0);
+        if (detail > 0) fine.Update(cap);
+
+        double top = -100;
+        double lo = 50, ratio = Math.Pow(16000 / lo, 1.0 / levels.Length);
+        for (int b = 0; b < levels.Length; b++) {
+            double f0 = lo * Math.Pow(ratio, b), f1 = f0 * ratio, mid = Math.Sqrt(f0 * f1);
+            double db = fast.Band(f0, f1);
+            // All fine below 300 Hz, fading to all fast by 1200 Hz.
+            double mix = detail * Math.Max(0, Math.Min(1, Math.Log(1200 / mid, 2) / 2));
+            if (mix > 0) db += (fine.Band(f0, f1) - db) * mix;
+            // Music falls off toward the treble, so tilt it up 3 dB per octave.
+            db += 3 * Math.Log(mid / 1000, 2);
+            levels[b] = db;
+            top = Math.Max(top, db);
+        }
+        // Auto gain: Spotify's own volume slider changes what we hear, so follow the loudest band.
+        if (top > reference) reference += (top - reference) * 0.3;
+        else reference = Math.Max(-55, reference - 0.03);
+        for (int b = 0; b < levels.Length; b++)
+            levels[b] = Math.Max(0, Math.Min(1, (levels[b] - reference + 36) / 36));
+    }
+}
+
+class Theme {
+    public string Name;
+    public int[] Stops;               // bar colours, top first
+    public int Back, Dots, Peak, Accent, Accent2;
+    public double Glow;
+    public bool Zones;                // LEDs use solid green / yellow / red instead of the bar colours
+
+    public static readonly Theme[] All = {
+        // Winamp's default viscolor.txt.
+        new Theme { Name = "Winamp classic", Zones = true, Dots = 0x182129, Peak = 0x969696, Accent = 0x29CE10, Accent2 = 0x188408,
+            Stops = new[] { 0xEF3110, 0xCE2910, 0xD65A00, 0xD66600, 0xD67300, 0xC67B08, 0xDEA518, 0xD6B521,
+                            0xBDDE29, 0x94DE21, 0x29CE10, 0x32BE10, 0x39B510, 0x319C08, 0x299400, 0x188408 } },
+        new Theme { Name = "Neon", Back = 0x07030F, Dots = 0x1B0F2C, Peak = 0xE8FBFF, Accent = 0xFF2A9D, Accent2 = 0x7A1FFF, Glow = 1,
+            Stops = new[] { 0x00F0FF, 0x9B30FF, 0xFF2A8A } },
+        // Colours from the site's style.css.
+        new Theme { Name = "Conspicuous Technologist", Back = 0x050510, Dots = 0x101A2A, Peak = 0xB0C8E0, Accent = 0x00D4FF, Accent2 = 0x7722BB, Glow = 0.8,
+            Stops = new[] { 0xCC44FF, 0x6688FF, 0x00D4FF, 0x00AAFF } },
+        new Theme { Name = "Album art" },
+    };
+
+    public static Theme FromArt(int[] c) {
+        if (c == null) return All[1];
+        return new Theme { Name = "Album art", Back = Mix(0x040406, c[0], 0.03), Dots = Mix(0x08080C, c[0], 0.13), Peak = Mix(c[2], 0xFFFFFF, 0.6),
+            Accent = c[1], Accent2 = c[0], Glow = 0.9, Stops = new[] { c[2], c[1], c[0] } };
+    }
+
+    public static int Mix(int from, int to, double t) {
+        int c = 0;
+        for (int shift = 0; shift <= 16; shift += 8) {
+            int a = from >> shift & 255, b = to >> shift & 255;
+            c |= (int)Math.Round(a + (b - a) * t) << shift;
+        }
+        return c;
+    }
+
+    public int Bar(double t) {        // 0 = top colour, 1 = bottom colour
+        double x = t * (Stops.Length - 1);
+        int i = Math.Min((int)x, Stops.Length - 2);
+        return Mix(Stops[i], Stops[i + 1], x - i);
+    }
+}
+
+class Settings {
+    public bool Led, Crt, Grid, Rain, Title, See, OnTop = true;
+    public int Clear = 50;            // how see-through the bars are in see-through mode, percent
+    public int Theme, Scale = 6, X = int.MinValue, Y;
+    public string Path;
+
+    public void Load() {
+        if (!System.IO.File.Exists(Path)) return;
+        foreach (var line in System.IO.File.ReadAllLines(Path)) {
+            int eq = line.IndexOf('=');
+            var f = eq < 0 ? null : GetType().GetField(line.Substring(0, eq));
+            if (f == null || f.Name == "Path") continue;
+            try { f.SetValue(this, Convert.ChangeType(line.Substring(eq + 1), f.FieldType, System.Globalization.CultureInfo.InvariantCulture)); }
+            catch (FormatException) { } catch (OverflowException) { }
+        }
+        Clear = Math.Max(0, Math.Min(90, Clear));
+        Theme = Math.Max(0, Math.Min(global::Theme.All.Length - 1, Theme));
+    }
+
+    public void Save() {
+        var text = new System.Text.StringBuilder();
+        foreach (var f in GetType().GetFields())
+            if (f.Name != "Path") text.AppendLine(f.Name + "=" + Convert.ToString(f.GetValue(this), System.Globalization.CultureInfo.InvariantCulture));
+        try {
+            System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(Path));
+            System.IO.File.WriteAllText(Path, text.ToString());
+        } catch (System.IO.IOException) { } catch (UnauthorizedAccessException) { }
+    }
+}
+
+class VizForm : Form {
+    // Smallest grid is Winamp's analyzer: 19 bars, 3 px wide with a 1 px gap, 16 px tall.
+    // Up to Block screen pixels per grid pixel it just scales; past that the grid grows instead.
+    const int W = 19 * 4 + 1, H = 18, Block = 6;
+    const int MinScale = 2, MaxScale = 48, Grip = 10;
+
+    readonly SpotifyCapture cap;
+    readonly TrackWatcher track = new TrackWatcher();
+    readonly Settings set;
+    readonly Analyzer analyzer = new Analyzer();
+    double[] levels = new double[0], bars = new double[0], peaks = new double[0], fall = new double[0]; // all 0..1
+    int block, gridW, gridH;
+    int pitch = 4, seg = 2;           // bar spacing, and LED segment spacing, in grid pixels
+    int[] pixels;
+    int vizH, strip, textPx, horizon, barsX, barsY;
+    readonly Stopwatch clock = Stopwatch.StartNew();
+    double last, rainTime, scroll, delta;
+    bool fullScreen;
+    Point windowedAt;
+    Theme theme;
+    TrackInfo themeTrack;
+    int themeIndex = -1;
+    string drawnText;
+
+    IntPtr dc, rc;
+    Program scene, finish;
+    Texture canvasTex, textTex, glyphTex, sceneTex, buttonTex;
+    const int Cell = 11;              // window buttons are 11x11 pixel art: minimize, full screen, close
+    double buttonShow, mouseMovedAt = -10;
+    Point mouseWas;
+    int hot = -1, pressed = -1, buttonsDrawn = -1;
+    public int ForceHover = -1;       // testing only: pretend the mouse is over this button
+    readonly Texture[] emit = new Texture[2];
+    readonly int[] fbo = new int[2];
+    int turn;
+
+    [StructLayout(LayoutKind.Sequential)] struct Blur { public int Flags; public bool Enable; public IntPtr Region; public bool Max; }
+    [StructLayout(LayoutKind.Sequential)] struct Msg { public IntPtr Hwnd; public int Message; public IntPtr W, L; public int Time, X, Y; }
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point p);
+    [DllImport("user32.dll")] static extern bool ReleaseCapture();
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern bool PeekMessage(out Msg m, IntPtr h, int min, int max, int remove);
+    [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
+    [DllImport("winmm.dll")] static extern int timeBeginPeriod(int ms);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateRectRgn(int l, int t, int r, int b);
+    [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr o);
+    [DllImport("dwmapi.dll")] static extern int DwmEnableBlurBehindWindow(IntPtr h, ref Blur b);
+
+    public VizForm(SpotifyCapture c, Settings s) {
+        cap = c;
+        set = s;
+        Text = "Spotify Viz";
+        FormBorderStyle = FormBorderStyle.None;
+        SetStyle(ControlStyles.Opaque | ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint, true);
+        TopMost = set.OnTop;
+        set.Scale = Math.Max(MinScale, Math.Min(MaxScale, set.Scale));
+        ClientSize = WindowSize(set.Scale);
+        StartPosition = FormStartPosition.CenterScreen;
+        if (set.X != int.MinValue) {
+            var spot = new Rectangle(set.X, set.Y, ClientSize.Width, ClientSize.Height);
+            foreach (var screen in Screen.AllScreens) {
+                var seen = Rectangle.Intersect(screen.WorkingArea, spot);
+                if (seen.Width >= 60 && seen.Height >= 30) { StartPosition = FormStartPosition.Manual; Location = spot.Location; }
+            }
+        }
+        BuildMenu();
+        StartGraphics();
+    }
+
+    // Draw whenever Windows has nothing else for us; the timer covers menus and window dragging.
+    public void RunLoop() {
+        timeBeginPeriod(1);   // without this, short sleeps round up to a whole frame
+        var timer = new System.Windows.Forms.Timer { Interval = 15 };
+        timer.Tick += delegate { if (clock.Elapsed.TotalSeconds - last > 0.03) Frame(); };
+        timer.Start();
+        Application.Idle += delegate {
+            Msg m;
+            while (!IsDisposed && !PeekMessage(out m, IntPtr.Zero, 0, 0, 0)) {
+                if (WindowState == FormWindowState.Minimized) { Thread.Sleep(50); continue; }
+                double wait = 0.006 - (clock.Elapsed.TotalSeconds - last);
+                if (wait > 0) Thread.Sleep((int)(wait * 1000) + 1);
+                Frame();
+            }
+        };
+        Application.Run(this);
+    }
+
+    void BuildMenu() {
+        var menu = new ContextMenuStrip();
+        var status = new ToolStripMenuItem("") { Enabled = false };
+        menu.Items.Add(status);
+        menu.Items.Add(new ToolStripSeparator());
+        var themes = new ToolStripMenuItem("Theme");
+        for (int i = 0; i < Theme.All.Length; i++) {
+            int n = i;
+            themes.DropDownItems.Add(new ToolStripMenuItem(Theme.All[i].Name, null, delegate { set.Theme = n; set.Save(); }));
+        }
+        themes.ShortcutKeyDisplayString = "T";
+        menu.Items.Add(themes);
+        var led = Item(menu, "LED style", "L", Keys.L);
+        menu.Items.Add(new ToolStripSeparator());
+        var title = Item(menu, "Song title", "N", Keys.N);
+        var rain = Item(menu, "Code rain", "R", Keys.R);
+        var grid = Item(menu, "Synthwave grid (bigger sizes)", "G", Keys.G);
+        var crt = Item(menu, "CRT", "C", Keys.C);
+        var see = Item(menu, "See-through", "S", Keys.S);
+        var amount = new ToolStripMenuItem("") { Enabled = false };
+        var slider = new TrackBar { Minimum = 0, Maximum = 90, TickStyle = TickStyle.None, AutoSize = false,
+            Size = new Size(200, 30), SmallChange = 5, LargeChange = 10, BackColor = ProfessionalColors.ToolStripDropDownBackground };
+        slider.ValueChanged += delegate {
+            amount.Text = "Bar see-through: " + slider.Value + "%";
+            if (slider.Value == set.Clear) return;
+            set.Clear = slider.Value;
+            if (!set.See) { Do(Keys.S); see.Checked = true; }   // moving it means you want to see it
+        };
+        menu.Items.Add(amount);
+        menu.Items.Add(new ToolStripControlHost(slider) { AutoSize = false, Size = new Size(200, 30) });
+        menu.Closed += delegate { set.Save(); };
+        menu.Items.Add(new ToolStripSeparator());
+        var top = new ToolStripMenuItem("Always on top", null, delegate { TopMost = set.OnTop = !set.OnTop; set.Save(); });
+        menu.Items.Add(top);
+        Item(menu, "Bigger", "+", Keys.Add);
+        Item(menu, "Smaller", "-", Keys.Subtract);
+        Item(menu, "Full screen", "F11", Keys.F11);
+        menu.Items.Add("Exit", null, delegate { Close(); });
+        menu.Opening += delegate {
+            status.Text = cap.Status;
+            slider.Value = set.Clear;
+            amount.Text = "Bar see-through: " + set.Clear + "%";
+            led.Checked = set.Led; title.Checked = set.Title; rain.Checked = set.Rain; grid.Checked = set.Grid;
+            crt.Checked = set.Crt; see.Checked = set.See; top.Checked = set.OnTop;
+            for (int i = 0; i < themes.DropDownItems.Count; i++) ((ToolStripMenuItem)themes.DropDownItems[i]).Checked = i == set.Theme;
+        };
+        ContextMenuStrip = menu;
+    }
+
+    ToolStripMenuItem Item(ContextMenuStrip menu, string text, string shown, Keys key) {
+        var item = new ToolStripMenuItem(text, null, delegate { Do(key); }) { ShortcutKeyDisplayString = shown };
+        menu.Items.Add(item);
+        return item;
+    }
+
+    bool Do(Keys key) {
+        switch (key) {
+            case Keys.Add: case Keys.Oemplus: case Keys.Oemplus | Keys.Shift: Rescale(1); return true;
+            case Keys.Subtract: case Keys.OemMinus: Rescale(-1); return true;
+            case Keys.F11: ToggleFullScreen(); return true;
+            case Keys.Escape: if (fullScreen) ToggleFullScreen(); return true;
+            case Keys.T: set.Theme = (set.Theme + 1) % Theme.All.Length; break;
+            case Keys.L: set.Led = !set.Led; break;
+            case Keys.R: set.Rain = !set.Rain; break;
+            case Keys.G: set.Grid = !set.Grid; break;
+            case Keys.C:
+                int before = Bezel;
+                set.Crt = !set.Crt;
+                int moved = before - Bezel;     // grow outward so the picture stays put
+                if (!fullScreen) Bounds = new Rectangle(new Point(Left + moved, Top + moved), WindowSize(set.Scale));
+                break;
+            case Keys.S: set.See = !set.See; if (fullScreen) Bounds = FullBounds(); break;
+            case Keys.N: set.Title = !set.Title; if (!fullScreen) ClientSize = WindowSize(set.Scale); break;
+            default: return false;
+        }
+        set.Save();
+        return true;
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys key) { return Do(key) || base.ProcessCmdKey(ref msg, key); }
+    protected override void OnMouseWheel(MouseEventArgs e) { Rescale(Math.Sign(e.Delta)); }
+
+    protected override void OnMouseDown(MouseEventArgs e) {
+        if (e.Button != MouseButtons.Left) return;
+        pressed = ButtonAt(e.Location);
+        if (pressed >= 0) return;
+        if (e.Clicks == 2) { ToggleFullScreen(); return; }
+        if (fullScreen) return;
+        ReleaseCapture();
+        SendMessage(Handle, 0xA1, (IntPtr)2, IntPtr.Zero); // drag as if by the title bar
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e) {
+        int hit = e.Button == MouseButtons.Left ? ButtonAt(e.Location) : -1;
+        if (hit >= 0 && hit == pressed) {
+            if (hit == 0) WindowState = FormWindowState.Minimized;
+            else if (hit == 1) ToggleFullScreen();
+            else Close();
+        }
+        pressed = -1;
+        base.OnMouseUp(e);
+    }
+
+    int ButtonPx { get { return Inner.Width < W * 4 ? 1 : Inner.Width < 1400 ? 2 : 3; } }
+    Rectangle ButtonBox {
+        get {
+            int px = ButtonPx, w = Cell * 3 * px, gap = 3 * px;
+            return new Rectangle(ClientSize.Width - Bezel - gap - w, Bezel + gap, w, Cell * px);
+        }
+    }
+    int ButtonAt(Point p) {
+        var box = ButtonBox;
+        return buttonShow > 0.2 && box.Contains(p) ? (p.X - box.X) / (Cell * ButtonPx) : -1;
+    }
+
+    // The buttons fade in while the mouse is over the window. In full screen they hide again when it rests.
+    void TrackMouse() {
+        var at = Cursor.Position;
+        if (at != mouseWas) { mouseWas = at; mouseMovedAt = last; }
+        bool over = Bounds.Contains(at) && WindowFromPoint(at) == Handle;
+        bool show = ForceHover >= 0 || over && (!fullScreen || last - mouseMovedAt < 2);
+        buttonShow = Math.Max(0, Math.Min(1, buttonShow + (show ? 1 : -1) * delta / 0.15));
+        hot = ForceHover >= 0 ? ForceHover : over ? ButtonAt(PointToClient(at)) : -1;
+    }
+
+    void DrawButtons() {
+        int state = (hot + 1) * 2 + (fullScreen ? 1 : 0);
+        if (state == buttonsDrawn) return;
+        buttonsDrawn = state;
+        string[][] icons = {
+            new[] { "", "", "", "", "", "", "", "  #######" },
+            fullScreen
+                ? new[] { "", "", "    #####", "    #   #", "  ##### #", "  #   # #", "  #   ###", "  #   #", "  #####" }
+                : new[] { "", "", "  #######", "  #######", "  #     #", "  #     #", "  #     #", "  #     #", "  #######" },
+            new[] { "", "", "  #     #", "   #   #", "    # #", "     #", "    # #", "   #   #", "  #     #" } };
+        var art = new int[Cell * 3 * Cell];
+        for (int n = 0; n < 3; n++)
+            for (int y = 0; y < Cell; y++)
+                for (int x = 0; x < Cell; x++) {
+                    bool ink = y < icons[n].Length && x < icons[n][y].Length && icons[n][y][x] == '#';
+                    int back = n != hot ? unchecked((int)0xC814161C) : n == 2 ? unchecked((int)0xFFC42B1C) : unchecked((int)0xF0444B5C);
+                    art[y * Cell * 3 + n * Cell + x] = ink ? unchecked((int)(n == hot ? 0xFFFFFFFF : 0xFFC8CCD6)) : back;
+                }
+        buttonTex.Set(Cell * 3, Cell, art);
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e) {
+        var at = fullScreen ? windowedAt : WindowState == FormWindowState.Minimized ? RestoreBounds.Location : Location;
+        set.X = at.X; set.Y = at.Y;
+        set.Save();
+        base.OnFormClosing(e);
+    }
+
+    static int TextPx(int width) { return width < W * Block ? 1 : 2 + (width - W * Block) / 500; }
+    int StripFor(int width) { return set.Title ? TextPx(width) * 15 : 0; }
+    // Thickness of the CRT's plastic surround, which goes around the picture instead of over it.
+    // Full screen doesn't get one.
+    int BezelFor(int width) { return set.Crt ? Math.Max(9, Math.Min(44, 14 + (width - W * Block) / 48)) : 0; }
+    int Bezel { get { return fullScreen ? 0 : BezelFor(W * set.Scale); } }
+    Size Inner { get { int b = Bezel * 2; return new Size(Math.Max(1, ClientSize.Width - b), Math.Max(1, ClientSize.Height - b)); } }
+    Size WindowSize(int scale) {
+        int w = W * scale, b = BezelFor(w) * 2;
+        return new Size(w + b, H * scale + StripFor(w) + b);
+    }
+
+    void Rescale(int d) {
+        if (fullScreen) return;
+        set.Scale = Math.Max(MinScale, Math.Min(MaxScale, set.Scale + d));
+        ClientSize = WindowSize(set.Scale);
+        set.Save();
+    }
+
+    // Windows stops blending a window that exactly covers the screen, so see-through is a pixel taller.
+    Rectangle FullBounds() {
+        var b = Screen.FromControl(this).Bounds;
+        if (set.See) b.Height++;
+        return b;
+    }
+
+    void ToggleFullScreen() {
+        fullScreen = !fullScreen;
+        if (fullScreen) { windowedAt = Location; Bounds = FullBounds(); }
+        else Bounds = new Rectangle(windowedAt, WindowSize(set.Scale));
+    }
+
+    protected override CreateParams CreateParams {
+        get { var p = base.CreateParams; p.ClassStyle |= 0x20; p.Style |= 0x20000; return p; }   // CS_OWNDC for OpenGL; WS_MINIMIZEBOX so the taskbar can minimize it
+    }
+
+    protected override void WndProc(ref Message m) {
+        base.WndProc(ref m);
+        if (fullScreen) return;
+        if (m.Msg == 0x84) {          // WM_NCHITTEST: make the edges and corners grabbable
+            int xy = unchecked((int)m.LParam.ToInt64());
+            var p = PointToClient(new Point((short)xy, (short)(xy >> 16)));
+            int col = p.X < Grip ? 0 : p.X >= ClientSize.Width - Grip ? 2 : 1;
+            int row = p.Y < Grip ? 0 : p.Y >= ClientSize.Height - Grip ? 2 : 1;
+            if ((row != 1 || col != 1) && ButtonAt(p) < 0)
+                m.Result = (IntPtr)new[] { 13, 12, 14, 10, 1, 11, 16, 15, 17 }[row * 3 + col];
+        } else if (m.Msg == 0x214) {  // WM_SIZING: snap to whole pixel sizes and keep the shape
+            int edge = m.WParam.ToInt32();
+            int l = Marshal.ReadInt32(m.LParam, 0), t = Marshal.ReadInt32(m.LParam, 4);
+            int r = Marshal.ReadInt32(m.LParam, 8), b = Marshal.ReadInt32(m.LParam, 12);
+            int rim = Bezel * 2;
+            double sx = (r - l - rim) / (double)W, sy = (b - t - rim - StripFor(W * set.Scale)) / (double)H;
+            double want = edge <= 2 ? sx : edge == 3 || edge == 6 ? sy : Math.Max(sx, sy);
+            set.Scale = Math.Max(MinScale, Math.Min(MaxScale, (int)Math.Round(want)));
+            var size = WindowSize(set.Scale);
+            if (edge == 1 || edge == 4 || edge == 7) l = r - size.Width; else r = l + size.Width;
+            if (edge >= 3 && edge <= 5) t = b - size.Height; else b = t + size.Height;
+            Marshal.WriteInt32(m.LParam, 0, l); Marshal.WriteInt32(m.LParam, 4, t);
+            Marshal.WriteInt32(m.LParam, 8, r); Marshal.WriteInt32(m.LParam, 12, b);
+            m.Result = (IntPtr)1;
+        }
+    }
+
+    // Picks the block size and grid for the current window size.
+    void FitGrid() {
+        var area = Inner;
+        textPx = TextPx(area.Width);
+        strip = StripFor(area.Width);
+        vizH = Math.Max(1, area.Height - strip);
+        horizon = set.Grid && vizH >= 200 ? (int)(vizH * 0.64) : 0;
+        int room = horizon > 0 ? horizon : vizH;
+        int size = Math.Max(1, Math.Min(Block, area.Width / W));
+        size = Math.Max(size, area.Width / 320);   // keep blocks in proportion on 1440p and 4K
+        int h = Math.Max(3, room / size);
+        // LED bars get fatter as the window grows, topping out around 32 bars of 44 segments.
+        pitch = set.Led ? Math.Max(4, Math.Min(10, area.Width / size / 32)) : 4;
+        seg = Math.Max(2, Math.Min(4, (h - 2) / 44));
+        int count = Math.Max(1, (area.Width / size - 1) / pitch), w = count * pitch + 1;
+        block = size;
+        barsX = (area.Width - w * size) / 2;
+        // With the floor on, the bars stand right on the horizon.
+        barsY = horizon > 0 ? horizon - (h - 1) * size : (room - h * size) / 2;
+        if (pixels == null || w != gridW || h != gridH) { gridW = w; gridH = h; pixels = new int[w * h]; }
+        if (count == bars.Length) return;
+        levels = new double[count];
+        bars = Spread(bars, count); peaks = Spread(peaks, count); fall = Spread(fall, count);
+    }
+
+    // Carries bar heights over to a new bar count so resizing doesn't blink.
+    static double[] Spread(double[] old, int count) {
+        var a = new double[count];
+        if (old.Length > 0) for (int i = 0; i < count; i++) a[i] = old[i * old.Length / count];
+        return a;
+    }
+
+    void Step() {
+        FitGrid();
+        double now = clock.Elapsed.TotalSeconds;
+        delta = Math.Min(0.1, now - last);
+        last = now;
+        var info = track.Current;
+        if (themeIndex != set.Theme || themeTrack != info) {
+            theme = set.Theme == Theme.All.Length - 1 ? Theme.FromArt(info.ArtColors) : Theme.All[set.Theme];
+            themeIndex = set.Theme; themeTrack = info;
+        }
+        analyzer.Run(cap, levels);
+        double loud = 0;
+        for (int b = 0; b < bars.Length; b++) {
+            bars[b] = Math.Max(levels[b], bars[b] - 2.5 * delta);
+            if (bars[b] >= peaks[b]) { peaks[b] = bars[b]; fall[b] = 0; }
+            else { fall[b] += 1.5625 * delta; peaks[b] = Math.Max(0, peaks[b] - fall[b] * delta); }
+            loud += bars[b] / bars.Length;
+        }
+        rainTime += delta * (0.35 + 2.2 * loud);
+        scroll += delta * 28;
+        Array.Clear(pixels, 0, pixels.Length);
+        // Dots and unlit LEDs would sit on top of the backgrounds, so they step aside.
+        bool plain = !set.Rain && !set.See && horizon == 0;
+        if (set.Led) PaintLeds(plain); else PaintBars(plain);
+    }
+
+    const int Lit = unchecked((int)0xFF000000), Dim = unchecked((int)0x80000000);
+
+    void PaintBars(bool dots) {
+        int rows = gridH - 2;
+        if (dots)
+            for (int y = 1; y < gridH; y += 2)
+                for (int x = 0; x < gridW; x += 2) pixels[y * gridW + x] = Dim | theme.Dots;
+        for (int i = 0; i < rows; i++) {
+            int color = Lit | theme.Bar(rows > 1 ? (rows - 1 - i) / (double)(rows - 1) : 1), row = (gridH - 2 - i) * gridW;
+            for (int b = 0; b < bars.Length; b++)
+                if (i < (int)Math.Round(bars[b] * rows))
+                    for (int x = 1 + b * 4; x < 4 + b * 4; x++) pixels[row + x] = color;
+        }
+        for (int b = 0; b < bars.Length; b++) {
+            int p = (int)Math.Round(peaks[b] * rows);
+            if (p > 0) for (int x = 1 + b * 4; x < 4 + b * 4; x++) pixels[(gridH - 1 - p) * gridW + x] = Lit | theme.Peak;
+        }
+    }
+
+    void PaintLeds(bool unlitToo) {
+        int count = Math.Max(1, (gridH - 2) / seg);
+        for (int i = 0; i < count; i++) {
+            double at = (i + 0.5) / count;
+            int lit = !theme.Zones ? theme.Bar(1 - at) : at > 0.82 ? 0xEF3110 : at > 0.62 ? 0xDEB518 : 0x29CE10;
+            int unlit = (lit >> 3) & 0x1F1F1F;
+            for (int b = 0; b < bars.Length; b++) {
+                bool on = i < (int)Math.Round(bars[b] * count) || i == (int)Math.Round(peaks[b] * count) - 1;
+                if (!on && !unlitToo) continue;
+                for (int y = 0; y < seg - 1; y++)
+                    for (int x = 1; x < pitch; x++)
+                        pixels[(gridH - 2 - i * seg - y) * gridW + b * pitch + x] = on ? Lit | lit : Dim | unlit;
+            }
+        }
+    }
+
+    void StartGraphics() {
+        dc = GetDC(Handle);
+        rc = GL.Start(dc);
+        var blur = new Blur { Flags = 3, Enable = true, Region = CreateRectRgn(0, 0, -1, -1) };
+        DwmEnableBlurBehindWindow(Handle, ref blur);   // empty blur region = honour our alpha channel
+        DeleteObject(blur.Region);
+        scene = new Program(Shaders.Scene);
+        finish = new Program(Shaders.Finish);
+        canvasTex = new Texture(false, false);
+        textTex = new Texture(false, false);
+        glyphTex = new Texture(false, false);
+        buttonTex = new Texture(false, false);
+        sceneTex = new Texture(true, false);
+        for (int i = 0; i < 2; i++) { emit[i] = new Texture(true, true); GL.GenFramebuffers(1, out fbo[i]); }
+        SetTexture(glyphTex, Glyphs());
+    }
+
+    static void SetTexture(Texture t, Bitmap bmp) {
+        var data = new int[bmp.Width * bmp.Height];
+        var d = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        Marshal.Copy(d.Scan0, data, 0, data.Length);
+        bmp.UnlockBits(d);
+        t.Set(bmp.Width, bmp.Height, data);
+        bmp.Dispose();
+    }
+
+    // 64 mirrored half-width katakana and digits, 8x12 each.
+    static Bitmap Glyphs() {
+        var sheet = new Bitmap(64, 96, PixelFormat.Format32bppArgb);
+        using (var font = new Font("MS Gothic", 12, GraphicsUnit.Pixel))
+            for (int i = 0; i < 64; i++)
+                using (var one = new Bitmap(8, 12, PixelFormat.Format32bppArgb)) {
+                    using (var g = Graphics.FromImage(one)) {
+                        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.SingleBitPerPixelGridFit;
+                        string c = i < 56 ? ((char)(0xFF66 + i)).ToString() : (i - 56 + 2).ToString();
+                        g.DrawString(c, font, Brushes.White, 1, 0, StringFormat.GenericTypographic);
+                    }
+                    for (int y = 0; y < 12; y++)
+                        for (int x = 0; x < 8; x++) sheet.SetPixel(i % 8 * 8 + 7 - x, i / 8 * 12 + y, one.GetPixel(x, y));
+                }
+        return sheet;
+    }
+
+    // Draws the title one bit per pixel, so it stays chunky when blown up.
+    void DrawTitle() {
+        string text = track.Current.Text;
+        if (text == "") text = "Spotify";
+        string key = text + "|" + Inner.Width;
+        if (key == drawnText) return;
+        drawnText = key;
+        scroll = 0;
+        using (var font = new Font("Tahoma", 11, FontStyle.Bold, GraphicsUnit.Pixel))
+        using (var probe = new Bitmap(1, 1))
+        using (var pg = Graphics.FromImage(probe)) {
+            var fmt = new StringFormat(StringFormat.GenericTypographic);
+            fmt.FormatFlags |= StringFormatFlags.MeasureTrailingSpaces | StringFormatFlags.NoWrap;
+            pg.TextRenderingHint = System.Drawing.Text.TextRenderingHint.SingleBitPerPixelGridFit;
+            int w = (int)Math.Ceiling(pg.MeasureString(text, font, 99999, fmt).Width) + 2;
+            if (w * textPx > Inner.Width) {
+                text += "    ***    ";
+                w = (int)Math.Ceiling(pg.MeasureString(text, font, 99999, fmt).Width);
+            }
+            var bmp = new Bitmap(Math.Min(w, 8192), 13, PixelFormat.Format32bppArgb);
+            using (var g = Graphics.FromImage(bmp)) {
+                g.TextRenderingHint = pg.TextRenderingHint;
+                g.DrawString(text, font, Brushes.White, 0, 0, fmt);
+            }
+            SetTexture(textTex, bmp);
+        }
+    }
+
+    void Render(int target) {
+        int fullW = ClientSize.Width, fullH = ClientSize.Height, w = Inner.Width, h = Inner.Height;
+        if (fullW < 1 || fullH < 1) return;
+        if (sceneTex.W != w || sceneTex.H != h) {
+            sceneTex.Set(w, h, null);
+            for (int i = 0; i < 2; i++) {
+                emit[i].Set(w, h, null);
+                GL.BindFramebuffer(0x8D40, fbo[i]);
+                GL.FramebufferTexture2D(0x8D40, 0x8CE0, 0x0DE1, sceneTex.Id, 0);
+                GL.FramebufferTexture2D(0x8D40, 0x8CE1, 0x0DE1, emit[i].Id, 0);
+                GL.DrawBuffers(2, new[] { 0x8CE0, 0x8CE1 });
+                if (GL.CheckFramebufferStatus(0x8D40) != 0x8CD5) throw new Exception("Couldn't set up the drawing surface.");
+                GL.glClear(0x4000);
+            }
+        }
+        GL.ActiveTexture(0x84C0);
+        canvasTex.Set(gridW, gridH, pixels);
+        if (set.Title) DrawTitle();
+        if (buttonShow > 0) DrawButtons();
+
+        turn = 1 - turn;
+        GL.glViewport(0, 0, w, h);
+        GL.BindFramebuffer(0x8D40, fbo[turn]);
+        scene.Use();
+        scene.Tex("uCanvas", 0, canvasTex.Id); scene.Tex("uText", 1, textTex.Id);
+        scene.Tex("uGlyph", 2, glyphTex.Id); scene.Tex("uPrev", 3, emit[1 - turn].Id);
+        scene.Set("uRes", w, h);
+        scene.Set("uTextSize", textTex.W, textTex.H);
+        scene.Set("uBars", barsX, barsY, gridW * block, gridH * block);
+        scene.Set("uBlock", (double)block); scene.Set("uHorizon", (double)horizon); scene.Set("uVizH", (double)vizH);
+        scene.Set("uTextPx", (double)textPx); scene.Set("uScroll", Math.Floor(scroll));
+        scene.Set("uTime", last % 3600); scene.Set("uRainT", rainTime);
+        scene.Set("uDecay", set.Crt ? Math.Exp(-delta / 0.13) : 0.0);
+        scene.Set("uRainPx", vizH >= 400 ? 2.0 : 1.0);
+        scene.Set("uSolid", set.See ? 1 - set.Clear / 100.0 : 1.0);
+        scene.Set("uSee", set.See ? 1 : 0); scene.Set("uRain", set.Rain ? 1 : 0);
+        scene.Color("uBg", theme.Back); scene.Color("uAccent", theme.Accent); scene.Color("uAccent2", theme.Accent2);
+        GL.glDrawArrays(4, 0, 3);
+
+        double glow = set.Crt ? Math.Max(theme.Glow, 0.45) : theme.Glow;
+        if (glow > 0) { GL.glBindTexture(0x0DE1, emit[turn].Id); GL.GenerateMipmap(0x0DE1); }
+        GL.BindFramebuffer(0x8D40, target);
+        GL.glViewport(0, 0, fullW, fullH);
+        finish.Use();
+        finish.Set("uOuter", fullW, fullH); finish.Set("uBezel", (double)Bezel);
+        // See-through has no window edge to show, unless the CRT gives it one.
+        bool framed = !fullScreen && (set.Crt || !set.See);
+        finish.Set("uRound", !framed ? 0.0 : set.Crt ? Bezel * 1.1 : Math.Min(12.0, 3 + block * 1.5));
+        finish.Set("uEdge", framed ? Math.Max(1.0, Math.Min(3.0, block / 2.0)) : 0.0);
+        finish.Tex("uScene", 0, sceneTex.Id); finish.Tex("uEmit", 1, emit[turn].Id);
+        var box = ButtonBox;
+        finish.Tex("uButtons", 2, buttonTex.Id);
+        finish.Set("uBtn", box.X, box.Y, box.Width, box.Height);
+        finish.Set("uBtnPx", (double)ButtonPx); finish.Set("uBtnShow", buttonShow);
+        finish.Set("uRes", w, h);
+        finish.Set("uGlow", glow); finish.Set("uTime", last % 3600);
+        finish.Set("uLine", (double)Math.Max(2, block / 2));
+        finish.Set("uCrt", set.Crt ? 1 : 0); finish.Set("uSee", set.See ? 1 : 0);
+        GL.glDrawArrays(4, 0, 3);
+    }
+
+    void Frame() {
+        if (IsDisposed || WindowState == FormWindowState.Minimized) return;
+        Step();
+        TrackMouse();
+        Render(0);
+        GL.SwapBuffers(dc);
+    }
+
+    protected override void OnPaint(PaintEventArgs e) { }
+
+    // Runs a few seconds without showing a window, then saves the last frame and a log.
+    public void SelfTest(string png, Size size) {
+        if (!size.IsEmpty) { ClientSize = size; fullScreen = true; }
+        int w = ClientSize.Width, h = ClientSize.Height, target;
+        var shot = new Texture(false, false);
+        shot.Set(w, h, null);
+        GL.GenFramebuffers(1, out target);
+        GL.BindFramebuffer(0x8D40, target);
+        GL.FramebufferTexture2D(0x8D40, 0x8CE0, 0x0DE1, shot.Id, 0);
+        double max = 0, ms = 0;
+        for (int i = 0; i < 250; i++) {
+            var t = Stopwatch.StartNew();
+            Step(); TrackMouse(); Render(target); GL.glFinish();
+            ms += t.Elapsed.TotalMilliseconds / 250;
+            foreach (var b in bars) max = Math.Max(max, b);
+            Thread.Sleep(12);
+        }
+        var data = new int[w * h];
+        GL.glReadPixels(0, 0, w, h, 0x80E1, 0x1401, data);
+        using (var bmp = new Bitmap(w, h, PixelFormat.Format32bppPArgb)) {
+            var d = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
+            for (int y = 0; y < h; y++) Marshal.Copy(data, (h - 1 - y) * w, d.Scan0 + y * d.Stride, w);
+            bmp.UnlockBits(d);
+            bmp.Save(png, ImageFormat.Png);
+        }
+        System.IO.File.WriteAllText(png + ".txt", string.Format(
+            "{0} tallest={1:0.00} bars={2} grid={3}x{4} block={5} frame={6:0.0}ms glerror={7} title={8} art={9} {10}\r\n",
+            cap.Status, max, bars.Length, gridW, gridH, block, ms, GL.glGetError(), track.Current.Text.Length,
+            track.Current.ArtColors == null ? "none" : string.Join(",", Array.ConvertAll(track.Current.ArtColors, c => c.ToString("X6"))), track.Error));
+    }
+
+    protected override void OnHandleDestroyed(EventArgs e) {
+        if (rc != IntPtr.Zero) { GL.Stop(rc); rc = IntPtr.Zero; }
+        base.OnHandleDestroyed(e);
+    }
+}
+
+static class Start {
+    [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+
+    // Options: --pid N (listen to another process), --settings file,
+    // --hover 0-2 (show the window buttons for testing), --selftest out.png, --size 1920x1080 (selftest only, as full screen)
+    [STAThread]
+    static void Main(string[] args) {
+        SetProcessDPIAware();
+        int pid = 0; string test = null; int hover = -1; var size = Size.Empty;
+        var set = new Settings { Path = System.IO.Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "SpotifyViz", "settings.txt") };
+        for (int i = 0; i + 1 < args.Length; i += 2) {
+            if (args[i] == "--pid") pid = int.Parse(args[i + 1]);
+            if (args[i] == "--hover") hover = int.Parse(args[i + 1]);
+            if (args[i] == "--settings") set.Path = args[i + 1];
+            if (args[i] == "--selftest") test = args[i + 1];
+            if (args[i] == "--size") { var d = args[i + 1].Split('x'); size = new Size(int.Parse(d[0]), int.Parse(d[1])); }
+        }
+        set.Load();
+        try {
+            var form = new VizForm(new SpotifyCapture(pid), set) { ForceHover = hover };
+            if (test != null) form.SelfTest(test, size);
+            else form.RunLoop();
+        } catch (Exception e) {
+            if (test != null) System.IO.File.WriteAllText(test + ".txt", e.ToString());
+            else MessageBox.Show(e.Message, "Spotify Viz");
+        }
+    }
+}

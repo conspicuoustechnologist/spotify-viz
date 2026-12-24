@@ -19,6 +19,7 @@ class PlaylistForm : Form {
     readonly VizForm viz;
     readonly Action<int> play;
     readonly Func<Keys, bool> command;
+    readonly SongLengths lengths = new SongLengths();
     readonly ToolTip tip = new ToolTip();
     readonly int row, pad, button;
 
@@ -287,6 +288,7 @@ class PlaylistForm : Form {
     void Sync() {
         if (version != player.Version) { 
             version = player.Version;
+            lengths.Retry();
             pressRow = dropAt = -1;                         // the rows changed, so drop any drag in progress
             int count = player.Files.Count;
             if (loads != player.Loads) { loads = player.Loads; picked.Clear(); anchor = -1; }
@@ -295,7 +297,7 @@ class PlaylistForm : Form {
             ScrollTo(top);
         }
         // Follow the song that's playing, unless that would lose a selection someone is working on.
-        if (current != player.Index) { current = player.Index; if (picked.Count <= 1 && pressRow < 0 && current >= 0) Select(current); }
+        if (current != player.Index) { current = player.Index; lengths.Retry(); if (picked.Count <= 1 && pressRow < 0 && current >= 0) Select(current); }
         dirty = true;
     }
 
@@ -310,6 +312,8 @@ class PlaylistForm : Form {
             double p = player.Position, n = player.Length;
             if ((int)p != (int)position || n != length || Fill(p, n) != Fill(position, length)) dirty = true;
             position = p; length = n;
+            if (n > 0 && player.Index >= 0 && lengths.Learn(player.Files[player.Index], n)) dirty = true;   // the player knows best
+            if (lengths.Fresh) { lengths.Fresh = false; dirty = true; }
             string text = "Playlist: song " + (player.Index + 1) + " of " + player.Files.Count + (picked.Count > 1 ? " (" + picked.Count + " selected)" : "") + ", " + (player.Playing ? "playing " : "stopped ") + Clock(position) + " of " + Clock(length);
             if (Text != text) Text = text;
         }
@@ -417,12 +421,23 @@ class PlaylistForm : Form {
 
                 var list = ListBox;
                 if (player.Files.Count == 0) Write(g, "Drop music here", new RectangleF(list.X, list.Y, list.Width, row), theme.Accent, left);
+                var unknown = new List<string>();
+                using (var right = new StringFormat(left) { Alignment = StringAlignment.Far })
                 for (int n = 0; n < Rows && top + n < player.Files.Count; n++) {
                     int i = top + n;
                     var r = new RectangleF(list.X, list.Y + n * row, list.Width, row);
                     if (picked.Contains(i)) FillRound(g, Rgb(Theme.Mix(theme.Back, theme.Accent2, .45), Math.Max(back, .35)), r, pad);
-                    Write(g, (i + 1) + ". " + Path.GetFileNameWithoutExtension(player.Files[i]), r, i == player.Index ? Theme.Mix(theme.Peak, 0xFFFFFF, .5) : theme.Accent, left);
+                    int color = i == player.Index ? Theme.Mix(theme.Peak, 0xFFFFFF, .5) : theme.Accent;
+                    double seconds;
+                    if (!lengths.Get(player.Files[i], out seconds)) unknown.Add(player.Files[i]);
+                    if (seconds > 0) {
+                        string lasts = Clock(seconds);
+                        float wide = g.MeasureString(lasts, Font).Width;
+                        if (wide * 3 < r.Width) { Write(g, lasts, r, color, right); r.Width -= wide; }   // no room in a very narrow list
+                    }
+                    Write(g, (i + 1) + ". " + Path.GetFileNameWithoutExtension(player.Files[i]), r, color, left);
                 }
+                lengths.Find(unknown);
                 if (dropAt >= 0)
                     using (var pen = new Pen(Rgb(theme.Peak, 1), Math.Max(2, row / 9))) { float ly = list.Y + (dropAt - top) * row; g.DrawLine(pen, list.X, ly, list.Right, ly); }
                 if (MaxTop > 0) {
@@ -432,6 +447,60 @@ class PlaylistForm : Form {
             }
             Layered.Paint(this, bmp);
         }
+    }
+}
+
+// Reads how long songs are, off the window's thread. Only the rows on screen are asked for.
+class SongLengths {
+    readonly Dictionary<string, double> known = new Dictionary<string, double>();   // 0 = couldn't read it
+    List<string> wanted = new List<string>();
+    bool working;
+    public volatile bool Fresh;        // something new to draw
+
+    // False means it hasn't been looked at yet.
+    public bool Get(string path, out double seconds) { lock (known) return known.TryGetValue(path, out seconds); }
+
+    // Returns true if that changes what the list shows.
+    public bool Learn(string path, double seconds) {
+        lock (known) {
+            double old;
+            known.TryGetValue(path, out old);
+            known[path] = seconds;
+            return (int)old != (int)seconds;
+        }
+    }
+
+    // Gives songs that couldn't be read another chance, in case the drive is back.
+    public void Retry() {
+        lock (known) {
+            var failed = new List<string>();
+            foreach (var k in known) if (k.Value <= 0) failed.Add(k.Key);
+            foreach (var path in failed) known.Remove(path);
+        }
+    }
+
+    public void Find(List<string> paths) {
+        lock (known) {
+            wanted = paths;                                 // forget rows that were scrolled past
+            if (working || paths.Count == 0) return;
+            working = true;
+        }
+        System.Threading.ThreadPool.QueueUserWorkItem(delegate {
+            while (true) {
+                string path = null;
+                lock (known) {
+                    foreach (var p in wanted) if (!known.ContainsKey(p)) { path = p; break; }
+                    if (path == null) { working = false; return; }
+                }
+                double seconds = 0;
+                try {
+                    var file = TrackWatcher.Wait(Windows.Storage.StorageFile.GetFileFromPathAsync(path), 20);
+                    seconds = TrackWatcher.Wait(file.Properties.GetMusicPropertiesAsync(), 20).Duration.TotalSeconds;
+                } catch (Exception) { }
+                lock (known) if (!known.ContainsKey(path)) known[path] = seconds;
+                Fresh = true;
+            }
+        });
     }
 }
 

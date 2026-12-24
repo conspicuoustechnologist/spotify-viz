@@ -1,5 +1,5 @@
 // Winamp-style spectrum analyzer that listens only to Spotify, or to the music files it plays itself (WASAPI process loopback).
-// Drawing is in Gl.cs, song info in Track.cs, file playback in Player.cs, playlist window in Playlist.cs. Needs Windows 10 2004+. Build with build.cmd (uses the compiler that ships with Windows).
+// Drawing is in Gl.cs, song info in Track.cs, file playback in Player.cs, playlist window in Playlist.cs, lyrics in Lyrics.cs, record labels in Labels.cs. Needs Windows 10 2004+. Build with build.cmd (uses the compiler that ships with Windows).
 using System;
 using System.Diagnostics;
 using System.Drawing;
@@ -327,7 +327,7 @@ class Theme {
 }
 
 class Settings {
-    public bool Led, Crt, Grid, Rain, Title, See, TimeLeft, List, OnTop = true;
+    public bool Led, Crt, Grid, Rain, Title, See, TimeLeft, List, Lyrics, Mtv, OnTop = true;
     public int Clear = 50;            // how see-through see-through mode is, percent
     public int Theme, Scale = 6, X = int.MinValue, Y;
     public int Attach = 1, ListW = 462, ListH = 300, ListX, ListY, ListOff;   // playlist: 0 = floating, 1 = below the visualizer, 2 = above; ListOff = how far right of its left edge
@@ -368,6 +368,8 @@ class VizForm : Form {
     readonly Settings set;
     readonly Player player;
     readonly PlaylistForm playlist;
+    readonly LyricFinder finder;
+    readonly LabelFinder labels;
     readonly CoverPopup bigCover = new CoverPopup();
     double onCover;                   // how long the mouse has been on the small cover
     TrackInfo Now { get { return cap.Own ? player.Info : track.Current; } }
@@ -393,10 +395,32 @@ class VizForm : Form {
 
     IntPtr dc, rc;
     Program scene, finish;
-    Texture canvasTex, textTex, glyphTex, sceneTex, buttonTex, ledTex, coverTex;
+    Texture canvasTex, textTex, glyphTex, sceneTex, buttonTex, ledTex, coverTex, lyricTex, creditTex, floorTex;
     const int Cell = 11;              // window buttons are 11x11 pixel art: minimize, full screen, close
     double buttonShow, mouseMovedAt = -10;
     Point mouseWas;
+    Rectangle words;                  // where the lyrics are in the picture; empty when there are none
+    string drawnWords;
+    bool crtForMtv;                   // MTV mode turned CRT on by itself
+    double dial;                      // the TV's channel knob, in radians
+    int channel;
+    string dialSong;
+    double wordsShow, lineShow;       // 0 to 1: all of the lyrics fading in or out, and the change from one line to the next
+    // Now and then the album art rides in on the synthwave grid.
+    const int TileSize = 3;           // in grid squares
+    const double GridSpeed = 1.1, GridDepth = 2.2;   // the same numbers as in the Scene shader
+    readonly Random dice = new Random();
+    int tileX;
+    double tileY, tileAt = -1;        // near edge, and when the next one sets off
+    bool tileOut;
+    string tileSong;
+    Rectangle credits;                // the music video credits in the picture
+    double creditShow;                // 0 to 1 as they fade in and out
+    string drawnCredits;
+    int wordsTop, wordRows;           // untimed lyrics: first row shown, and how many rows there are
+    Lyrics wrapped;
+    int wrappedFor;
+    readonly System.Collections.Generic.List<string> rowsOfWords = new System.Collections.Generic.List<string>();
     int hot = -1, pressed = -1, buttonsDrawn = -1;
     public int ForceHover = -1;       // testing only: pretend the mouse is over this button
     readonly Texture[] emit = new Texture[2];
@@ -432,6 +456,8 @@ class VizForm : Form {
                 if (seen.Width >= 60 && seen.Height >= 30) { StartPosition = FormStartPosition.Manual; Location = spot.Location; }
             }
         }
+        finder = new LyricFinder(System.IO.Path.Combine(System.IO.Path.GetDirectoryName(set.Path), "lyrics"));
+        labels = new LabelFinder(System.IO.Path.Combine(System.IO.Path.GetDirectoryName(set.Path), "labels"));
         BuildMenu();
         StartGraphics();
         player = new Player(this, volume);
@@ -511,12 +537,14 @@ class VizForm : Form {
         }
         themes.ShortcutKeyDisplayString = "T";
         menu.Items.Add(themes);
-        var led = Item(menu, "LED style", "L", Keys.L);
+        var led = Item(menu, "LED style", "B", Keys.B);
         menu.Items.Add(new ToolStripSeparator());
         var title = Item(menu, "Song title", "N", Keys.N);
+        var lyrics = Item(menu, "Karaoke mode", "L", Keys.L);
         var rain = Item(menu, "Code rain", "R", Keys.R);
         var grid = Item(menu, "Synthwave grid (bigger sizes)", "G", Keys.G);
         var crt = Item(menu, "CRT", "C", Keys.C);
+        var mtv = Item(menu, "MTV mode (looks labels up on musicbrainz.org)", "M", Keys.M);
         var see = Item(menu, "See-through", "S", Keys.S);
         var amount = new ToolStripMenuItem("") { Enabled = false };
         var slider = new TrackBar { Minimum = 0, Maximum = 90, TickStyle = TickStyle.None, AutoSize = false,
@@ -544,6 +572,10 @@ class VizForm : Form {
             showList.Checked = playlist.Visible;
             back.Visible = cap.Own;
             amount.Text = "See-through amount: " + set.Clear + "%";
+            lyrics.Checked = set.Lyrics; mtv.Checked = set.Mtv;
+            string state = finder.State;
+            lyrics.Text = "Karaoke mode" + (!set.Lyrics ? " (looks lyrics up on lrclib.net)" : state == "searching" ? " (searching)" : state == "none" ? " (no lyrics for this song)"
+                : state == "offline" ? " (can't reach lrclib.net)" : state == "plain" ? " (not timed, use the mouse wheel on them)" : "");
             led.Checked = set.Led; title.Checked = set.Title; rain.Checked = set.Rain; grid.Checked = set.Grid;
             crt.Checked = set.Crt; see.Checked = set.See; top.Checked = set.OnTop;
             for (int i = 0; i < themes.DropDownItems.Count; i++) ((ToolStripMenuItem)themes.DropDownItems[i]).Checked = i == set.Theme;
@@ -573,12 +605,18 @@ class VizForm : Form {
             case Keys.F11: ToggleFullScreen(); return true;
             case Keys.Escape: if (fullScreen) ToggleFullScreen(); return true;
             case Keys.T: set.Theme = (set.Theme + 1) % Theme.All.Length; break;
-            case Keys.L: set.Led = !set.Led; break;
+            case Keys.B: set.Led = !set.Led; break;
+            case Keys.L: set.Lyrics = !set.Lyrics; if (!fullScreen) ClientSize = WindowSize(set.Scale); break;
             case Keys.R: set.Rain = !set.Rain; break;
             case Keys.G: set.Grid = !set.Grid; break;
-            case Keys.C:
+            case Keys.M: case Keys.C:
                 int before = Bezel;
-                set.Crt = !set.Crt;
+                if (key == Keys.C) { set.Crt = !set.Crt; crtForMtv = false; }
+                else {
+                    set.Mtv = !set.Mtv;                                    // it's a TV, so CRT comes on with it and goes off again
+                    if (set.Mtv && !set.Crt) set.Crt = crtForMtv = true;
+                    else if (!set.Mtv && crtForMtv) set.Crt = crtForMtv = false;
+                }
                 int moved = before - Bezel;     // grow outward so the picture stays put
                 if (!fullScreen) Bounds = new Rectangle(new Point(Left + moved, Top + moved), WindowSize(set.Scale));
                 break;
@@ -591,7 +629,11 @@ class VizForm : Form {
     }
 
     protected override bool ProcessCmdKey(ref Message msg, Keys key) { return Do(key) || base.ProcessCmdKey(ref msg, key); }
-    protected override void OnMouseWheel(MouseEventArgs e) { Rescale(Math.Sign(e.Delta)); }
+    protected override void OnMouseWheel(MouseEventArgs e) {
+        // Over untimed lyrics the wheel scrolls them. Anywhere else it resizes.
+        if (wordRows > 0 && words.Contains(e.X - Bezel, e.Y - Bezel)) wordsTop -= Math.Sign(e.Delta);
+        else Rescale(Math.Sign(e.Delta));
+    }
 
     protected override void OnMouseDown(MouseEventArgs e) {
         if (e.Button != MouseButtons.Left) return;
@@ -626,7 +668,7 @@ class VizForm : Form {
     Rectangle ButtonBox {
         get {
             int px = ButtonPx, w = Cell * 3 * px, gap = 3 * px;
-            return new Rectangle(ClientSize.Width - Bezel - gap - w, Bezel + gap, w, Cell * px);
+            return new Rectangle(Bezel + Inner.Width - gap - w, Bezel + gap, w, Cell * px);
         }
     }
     int ButtonAt(Point p) {
@@ -681,14 +723,22 @@ class VizForm : Form {
     static int TextPx(int width) { return width < W * Block ? 1 : 2 + (width - W * Block) / 500; }
     const int StripRows = 15;         // height of the title strip in text pixels; the title itself is 13
     int StripFor(int width) { return set.Title ? TextPx(width) * StripRows : 0; }
+    // Karaoke mode's strip, below the title.
+    const int LyricRows = 3;
+    static int LyricPx(int width) { return Math.Max(width < 300 ? 10 : 12, Math.Min(64, width / 48)); }
+    static int LyricRowH(int width) { return LyricPx(width) * 5 / 4; }
+    int LyricsFor(int width) { return set.Lyrics ? LyricRowH(width) * LyricRows + LyricPx(width) / 2 : 0; }
     // Thickness of the CRT's plastic surround, which goes around the picture instead of over it.
     // Full screen doesn't get one.
     int BezelFor(int width) { return set.Crt ? Math.Max(9, Math.Min(44, 14 + (width - W * Block) / 48)) : 0; }
     int Bezel { get { return fullScreen ? 0 : BezelFor(W * set.Scale); } }
-    Size Inner { get { int b = Bezel * 2; return new Size(Math.Max(1, ClientSize.Width - b), Math.Max(1, ClientSize.Height - b)); } }
+    // MTV mode turns the frame into a TV set, with a panel of knobs on the right.
+    int PanelFor(int width) { return set.Crt && set.Mtv ? Math.Max(36, width * 18 / 100) : 0; }
+    int Panel { get { return fullScreen ? 0 : PanelFor(W * set.Scale); } }
+    Size Inner { get { int b = Bezel * 2; return new Size(Math.Max(1, ClientSize.Width - b - Panel), Math.Max(1, ClientSize.Height - b)); } }
     Size WindowSize(int scale) {
         int w = W * scale, b = BezelFor(w) * 2;
-        return new Size(w + b, H * scale + StripFor(w) + b);
+        return new Size(w + b + PanelFor(w), H * scale + StripFor(w) + LyricsFor(w) + b);
     }
 
     void Rescale(int d) {
@@ -737,7 +787,7 @@ class VizForm : Form {
             int l = Marshal.ReadInt32(m.LParam, 0), t = Marshal.ReadInt32(m.LParam, 4);
             int r = Marshal.ReadInt32(m.LParam, 8), b = Marshal.ReadInt32(m.LParam, 12);
             int rim = Bezel * 2;
-            double sx = (r - l - rim) / (double)W, sy = (b - t - rim - StripFor(W * set.Scale)) / (double)H;
+            double sx = (r - l - rim) / (W * (PanelFor(100000) / 100000.0 + 1)), sy = (b - t - rim - StripFor(W * set.Scale) - LyricsFor(W * set.Scale)) / (double)H;
             double want = edge <= 2 ? sx : edge == 3 || edge == 6 ? sy : Math.Max(sx, sy);
             set.Scale = Math.Max(MinScale, Math.Min(MaxScale, (int)Math.Round(want)));
             var size = WindowSize(set.Scale);
@@ -754,7 +804,7 @@ class VizForm : Form {
         var area = Inner;
         textPx = TextPx(area.Width);
         strip = StripFor(area.Width);
-        vizH = Math.Max(1, area.Height - strip);
+        vizH = Math.Max(1, area.Height - strip - LyricsFor(area.Width));
         horizon = set.Grid && vizH >= 200 ? (int)(vizH * 0.64) : 0;
         int room = horizon > 0 ? horizon : vizH;
         int size = Math.Max(1, Math.Min(Block, area.Width / W));
@@ -856,6 +906,9 @@ class VizForm : Form {
         buttonTex = new Texture(false, false);
         ledTex = new Texture(false, false);
         coverTex = new Texture(false, false);
+        lyricTex = new Texture(false, false);
+        creditTex = new Texture(false, false);
+        floorTex = new Texture(true, true);
         sceneTex = new Texture(true, false);
         for (int i = 0; i < 2; i++) { emit[i] = new Texture(true, true); GL.GenFramebuffers(1, out fbo[i]); }
         SetTexture(glyphTex, Glyphs());
@@ -973,6 +1026,156 @@ class VizForm : Form {
         }
     }
 
+    // Splits text into rows that fit. Breaks at spaces, or anywhere if one word is too long.
+    static void Wrap(Graphics g, Font font, StringFormat fmt, string text, int room, System.Collections.Generic.List<string> rows) {
+        while (g.MeasureString(text, font, 99999, fmt).Width > room && text.Length > 1) {
+            int cut = 1, over = text.Length;                               // cut always fits, over never does
+            while (over - cut > 1) {
+                int mid = (cut + over) / 2;
+                if (g.MeasureString(text.Substring(0, mid), font, 99999, fmt).Width <= room) cut = mid; else over = mid;
+            }
+            int space = text.LastIndexOf(' ', cut);
+            if (space > 0) cut = space;
+            rows.Add(text.Substring(0, cut).TrimEnd());
+            text = text.Substring(cut).TrimStart();
+        }
+        rows.Add(text);
+    }
+
+    void MoveTile() {
+        var info = Now;
+        if (info.Text != tileSong) { tileSong = info.Text; tileAt = last + 10 + dice.NextDouble() * 10; }
+        string playing = cap.Own && player.Index >= 0 ? player.Files[player.Index] : info.Text;   // a file's title changes once its tags are read
+        if (playing != dialSong) { if (!string.IsNullOrEmpty(dialSong)) channel++; dialSong = playing; }
+        dial += (channel * Math.PI / 6 - dial) * Math.Min(1, delta * 14);   // one click per song
+        double here = last % 3600 * GridSpeed;                             // how far the grid has scrolled
+        if (tileOut && (horizon == 0 || tileY + TileSize < here + GridDepth || tileY > here + GridDepth * 12)) tileOut = false;   // gone past, or the hourly clock wrapped
+        if (tileOut || last < tileAt || horizon == 0 || info.Art == null) return;
+        tileAt = last + 30 + dice.NextDouble() * 30;
+        const int Size = 256;
+        try {
+            var bmp = new Bitmap(Size, Size, PixelFormat.Format32bppArgb);
+            using (var g = Graphics.FromImage(bmp)) CoverPopup.DrawArt(g, info.Art, new Rectangle(0, 0, Size, Size));
+            SetTexture(floorTex, bmp);
+            GL.GenerateMipmap(0x0DE1);
+        } catch (ArgumentException) { return; }                            // not a picture Windows can read
+        tileX = dice.Next(-4, 2);                                          // lines up with the squares, and stays on screen until it's close
+        tileY = Math.Ceiling(here + GridDepth * 8);
+        tileOut = true;
+    }
+
+    static Font CreditFont(int px) {
+        // MTV used Kabel. These are the closest that a Windows PC might have, best first.
+        foreach (var name in new[] { "ITC Kabel", "Kabel", "Tw Cen MT", "Century Gothic", "Trebuchet MS" })
+            try {
+                using (var family = new FontFamily(name))
+                    if (family.IsStyleAvailable(FontStyle.Bold)) return new Font(family, px, FontStyle.Bold, GraphicsUnit.Pixel);
+            } catch (ArgumentException) { }                                // not installed
+        return new Font("Tahoma", px, FontStyle.Bold, GraphicsUnit.Pixel);
+    }
+
+    // Artist, song, album and label in the lower left for the first few seconds, like a music video on MTV.
+    void DrawCredits() {
+        // Asked for as soon as the song starts, so the label is there in time for the credits.
+        if (set.Mtv && Now.Title != "" && Now.Label == "") labels.Want(Now.Artist, Now.Album); else labels.Stop();
+        const double From = 1, To = 8, Fade = .4;
+        var info = Now;
+        double at = cap.Own ? player.Position : track.Time.Now;
+        creditShow = !set.Mtv || info.Title == "" ? 0 : Math.Max(0, Math.Min(1, Math.Min(at - From, To - at) / Fade));
+        if (creditShow <= 0) return;
+        int px = Math.Max(12, Math.Min(64, (int)(vizH * .06))), rowH = px * 6 / 5, left = px / 2, width = Inner.Width - left * 2;
+        var rows = new System.Collections.Generic.List<string>();
+        foreach (var s in new[] { info.Artist, "\"" + info.Title + "\"", info.Album, info.Label != "" ? info.Label : labels.Found }) if (s != "") rows.Add(s);
+        int below = px / 3, fit = Math.Max(1, (vizH - below) / rowH);
+        if (rows.Count > fit) rows.RemoveRange(fit, rows.Count - fit);
+        string key = string.Join("\n", rows.ToArray()) + "|" + width + "|" + vizH;
+        if (key == drawnCredits || width < 1) return;
+        drawnCredits = key;
+        var bmp = new Bitmap(width, rows.Count * rowH + px / 4, PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(bmp))
+        using (var font = CreditFont(px))
+        using (var dark = new SolidBrush(Color.FromArgb(200, 0, 0, 0)))
+        using (var fmt = new StringFormat(StringFormat.GenericTypographic) { Trimming = StringTrimming.EllipsisCharacter }) {
+            fmt.FormatFlags = StringFormatFlags.NoWrap;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            int drop = Math.Max(1, px / 12);
+            for (int pass = 0; pass < 2; pass++)                           // drop shadow, then white
+                for (int i = 0; i < rows.Count; i++)
+                    g.DrawString(rows[i], font, pass == 0 ? dark : Brushes.White, new RectangleF(pass == 0 ? drop : 0, i * rowH + (pass == 0 ? drop : 0), width - drop, rowH), fmt);
+        }
+        credits = new Rectangle(left, Math.Max(0, vizH - below - rows.Count * rowH), width, bmp.Height);
+        SetTexture(creditTex, bmp);
+    }
+
+    // Timed lyrics show the current line with the next one dimmer below. Untimed ones show as a block to scroll.
+    void DrawLyrics() {
+        var info = Now;
+        if (set.Lyrics && info.Text != "") finder.Want(info.Artist, info.Title, info.Album, cap.Own ? player.Length : track.Time.Length);
+        else finder.Stop();
+        var found = finder.Found;
+        bool gone = !set.Lyrics || found == null;
+        wordsShow = Math.Max(0, Math.Min(1, wordsShow + (gone ? -1 : 1) * delta / .4));
+        if (gone && set.Lyrics && wordsShow > 0) return;                   // the last song's words are still fading out
+        if (gone) { words = Rectangle.Empty; wordRows = 0; drawnWords = null; wrapped = null; return; }
+
+        int width = Inner.Width, px = LyricPx(width), rowH = LyricRowH(width), room = Math.Max(20, width - px * 2), y = vizH + strip;
+        var show = new System.Collections.Generic.List<string>();
+        int bright;                                                        // how many of the rows are the current line
+        string key;
+        using (var font = new Font("Tahoma", px, FontStyle.Bold, GraphicsUnit.Pixel))
+        using (var fmt = new StringFormat(StringFormat.GenericTypographic) { Alignment = StringAlignment.Center, Trimming = StringTrimming.None })
+        using (var probe = new Bitmap(1, 1))
+        using (var pg = Graphics.FromImage(probe)) {
+            fmt.FormatFlags = StringFormatFlags.NoWrap;
+            pg.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            if (found.Times != null) {
+                wordRows = 0;
+                double sec = (cap.Own ? player.Position : track.Time.Now) + 0.1;
+                int at = found.At(sec), next = at + 1;
+                double from = at < 0 ? double.MinValue : found.Times[at], to = next < found.Times.Length ? found.Times[next] : double.MaxValue;
+                double fade = Math.Min(.25, (to - from) / 4);              // quick lines get quick fades
+                lineShow = fade <= 0 ? 1 : Math.Max(0, Math.Min(1, Math.Min(sec - from, to - sec) / fade));
+                key = at + "|" + width + "|" + vizH + "|" + y + "|" + theme.Accent + "|" + found.GetHashCode();
+                if (key == drawnWords) return;
+                while (next < found.Lines.Length && found.Lines[next] == "") next++;
+                Wrap(pg, font, fmt, at < 0 ? "" : found.Lines[at], room, show);
+                bright = show.Count;
+                if (next < found.Lines.Length) Wrap(pg, font, fmt, found.Lines[next], room, show);
+            } else {
+                if (wrapped != found || wrappedFor != room * 100 + px) {
+                    if (wrapped != found) wordsTop = 0;
+                    wrapped = found; wrappedFor = room * 100 + px;
+                    rowsOfWords.Clear();
+                    foreach (var line in found.Lines) Wrap(pg, font, fmt, line, room, rowsOfWords);
+                }
+                wordRows = rowsOfWords.Count;
+                lineShow = 1;
+                wordsTop = Math.Max(0, Math.Min(wordRows - LyricRows, wordsTop));
+                key = "u" + wordsTop + "|" + width + "|" + vizH + "|" + y + "|" + theme.Accent + "|" + found.GetHashCode();
+                if (key == drawnWords) return;
+                show = rowsOfWords.GetRange(wordsTop, Math.Min(LyricRows, wordRows - wordsTop));
+                bright = show.Count;
+            }
+            drawnWords = key;
+            if (show.Count > LyricRows) show.RemoveRange(LyricRows, show.Count - LyricRows);
+            var bmp = new Bitmap(width, show.Count * rowH + px / 3, PixelFormat.Format32bppArgb);
+            using (var g = Graphics.FromImage(bmp))
+            using (var dark = new SolidBrush(Color.FromArgb(150, 0, 0, 0))) {
+                g.TextRenderingHint = pg.TextRenderingHint;
+                int rim = Math.Max(1, px / 14);
+                for (int i = 0; i < show.Count; i++) {
+                    int c = i < bright ? Theme.Mix(theme.Accent, 0xFFFFFF, .4) : Theme.Mix(theme.Accent, 0x000000, .3);
+                    for (int n = 0; n < 9; n++)
+                        if (n != 4) g.DrawString(show[i], font, dark, new RectangleF((n % 3 - 1) * rim, i * rowH + (n / 3) * rim, width, rowH), fmt);
+                    using (var ink = new SolidBrush(Color.FromArgb(255, c >> 16 & 255, c >> 8 & 255, c & 255)))
+                        g.DrawString(show[i], font, ink, new RectangleF(0, i * rowH + rim, width, rowH), fmt);
+                }
+            }
+            words = new Rectangle(0, y, width, bmp.Height);
+            SetTexture(lyricTex, bmp);
+        }
+    }
+
     // The background fades faster than the bars: it's gone at the slider's end, where the bars are still just visible.
     double Back { get { return set.See ? 1 - set.Clear / 90.0 : 1; } }
 
@@ -994,6 +1197,9 @@ class VizForm : Form {
         GL.ActiveTexture(0x84C0);
         canvasTex.Set(gridW, gridH, pixels);
         if (set.Title) { DrawTimer(); DrawCover(); DrawTitle(); }
+        MoveTile();
+        DrawCredits();
+        DrawLyrics();
         if (buttonShow > 0) DrawButtons();
 
         turn = 1 - turn;
@@ -1004,6 +1210,10 @@ class VizForm : Form {
         scene.Tex("uGlyph", 2, glyphTex.Id); scene.Tex("uPrev", 3, emit[1 - turn].Id);
         scene.Tex("uLed", 4, ledTex.Id); scene.Set("uLedW", (double)(set.Title ? ledW : 0));
         scene.Tex("uCover", 5, coverTex.Id); scene.Set("uArt", set.Title ? artW : 0, textPx, ArtFrame, textPx);
+        scene.Tex("uFloorArt", 8, floorTex.Id); scene.Set("uTile", tileX, tileY, TileSize, tileOut ? TileSize : 0);
+        scene.Tex("uCredits", 7, creditTex.Id); scene.Set("uCard", credits.X, credits.Y, credits.Width, credits.Height); scene.Set("uCardShow", creditShow);
+        scene.Set("uStrip", (double)strip); scene.Set("uWordsShow", wordsShow * lineShow);
+        scene.Tex("uLyric", 6, lyricTex.Id); scene.Set("uWords", words.X, words.Y, words.Width, words.Height);
         scene.Set("uRes", w, h);
         scene.Set("uTextSize", textTex.W, textTex.H);
         scene.Set("uBars", barsX, barsY, gridW * block, gridH * block);
@@ -1024,6 +1234,7 @@ class VizForm : Form {
         finish.Use();
         finish.Set("uOuter", fullW, fullH); finish.Set("uBezel", (double)Bezel);
         finish.Set("uBack", Back);
+        finish.Set("uPanel", (double)Panel); finish.Set("uDial", dial);
         bool framed = !fullScreen;
         finish.Set("uRound", !framed ? 0.0 : set.Crt ? Bezel * 1.1 : Math.Min(12.0, 3 + block * 1.5));
         finish.Set("uEdge", framed ? Math.Max(1.0, Math.Min(3.0, block / 2.0)) : 0.0);
@@ -1078,9 +1289,10 @@ class VizForm : Form {
             bmp.Save(png, ImageFormat.Png);
         }
         System.IO.File.WriteAllText(png + ".txt", string.Format(
-            "{0} tallest={1:0.00} bars={2} grid={3}x{4} block={5} frame={6:0.0}ms glerror={7} title={8} art={9} heard={11:0.0}s timer=[{12}] cover={13} {10}\r\n",
+            "{0} tallest={1:0.00} bars={2} grid={3}x{4} block={5} frame={6:0.0}ms glerror={7} title={8} art={9} heard={11:0.0}s timer=[{12}] cover={13} lyrics={14} rows={15} panel={24} dial={25:0.00} fade={23:0.00} words={16} drawn={17} credits={18} label=[{22}] show={19:0.00} tile={20},{21:0.000} {10}\r\n",
             cap.Status, max, bars.Length, gridW, gridH, block, ms, GL.glGetError(), Now.Text.Length,
-            Now.ArtColors == null ? "none" : string.Join(",", Array.ConvertAll(Now.ArtColors, c => c.ToString("X6"))), track.Error, heard, timer, artW > 0 ? coverPx : 0));
+            Now.ArtColors == null ? "none" : string.Join(",", Array.ConvertAll(Now.ArtColors, c => c.ToString("X6"))), track.Error, heard, timer, artW > 0 ? coverPx : 0,
+            finder.State, wordRows, words, (drawnWords ?? "").GetHashCode(), credits, creditShow, tileX, tileOut ? tileY - last % 3600 * GridSpeed : -1, labels.Found, wordsShow * lineShow, Panel, dial));
     }
 
     protected override void OnHandleDestroyed(EventArgs e) {

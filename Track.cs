@@ -7,7 +7,8 @@ using Windows.Foundation;
 using Windows.Media.Control;
 
 class TrackInfo {
-    public string Text = "";
+    public string Text = "", Artist = "", Title = "", Album = "", Label = "";    // Label = record label, which only files have
+    public void Name(string artist, string title, string album) { Artist = (artist ?? "").Trim(); Title = (title ?? "").Trim(); Album = (album ?? "").Trim(); }
     public int[] ArtColors;      // three colours, bottom to top; null when there's no artwork
     public byte[] Art;           // the cover itself, as an image file
     public void SetArt(byte[] image) { ArtColors = TrackWatcher.Palette(image); Art = image; }
@@ -68,6 +69,7 @@ class TrackWatcher {
                 if (artTries > 0) {
                     artTries--;
                     var info = new TrackInfo { Text = text };
+                    info.Name(m.Artist, m.Title, m.AlbumTitle);
                     try { if (m.Thumbnail != null) using (var art = Wait(m.Thumbnail.OpenReadAsync())) info.SetArt(Read(art)); }
                     catch (Exception e) { Error = e.Message; }
                     Current = info;
@@ -89,6 +91,8 @@ class TrackWatcher {
     public static TrackInfo FromFile(Windows.Storage.StorageFile file, string fallback) {
         var tags = Wait(file.Properties.GetMusicPropertiesAsync(), 20);
         var info = new TrackInfo { Text = string.IsNullOrWhiteSpace(tags.Title) ? fallback : Join(tags.Artist, tags.Title, tags.Album) };
+        info.Name(tags.Artist, tags.Title, tags.Album);
+        info.Label = (tags.Publisher ?? "").Trim();
         try {
             using (var art = Wait(file.GetThumbnailAsync(Windows.Storage.FileProperties.ThumbnailMode.MusicView, 512), 20))
                 if (art != null && art.Type == Windows.Storage.FileProperties.ThumbnailType.Image) info.SetArt(Read(art));

@@ -159,7 +159,13 @@ class Program {
 static class Shaders {
     // Draws bars, rain, floor and title. Output 0 is the picture, output 1 is only the parts that glow.
     public const string Scene = @"#version 330
-uniform sampler2D uCanvas, uText, uGlyph, uPrev, uLed, uCover;
+uniform sampler2D uCanvas, uText, uGlyph, uPrev, uLed, uCover, uLyric, uCredits, uFloorArt;
+uniform vec4 uTile;                  // album art lying on the floor: left and near edge in grid squares, width and depth (0 = none)
+uniform vec4 uCard;                  // music video credits: position and size in pixels
+uniform float uCardShow;             // 0 to 1 as they fade in and out
+uniform vec4 uWords;                 // lyrics: position and size in pixels, in their own strip below the title
+uniform float uWordsShow;            // 0 to 1 as they fade in and out
+uniform float uStrip;                // height of the title strip in pixels
 uniform vec4 uArt;                   // album art: slot width, gap around the frame, frame size, outline thickness, in pixels
 uniform float uTextY;                // where the title and timer start in their strip, in text pixels
 uniform float uLedW;                 // width of the LED timer in text pixels, 0 when there is none
@@ -217,6 +223,14 @@ void main(){
             l *= clamp(.45/w, 0., 1.);
             float k = max(l.x,l.y)*smoothstep(0.,.25,d);
             col = mix((uBg+uAccent2*.10*(1.-d))*uBack, col, d);
+            if (uTile.w>0.) {
+                vec2 q = (g-uTile.xy)/uTile.zw, at = vec2(q.x, 1.-q.y);
+                vec3 art = textureGrad(uFloorArt, at, dFdx(at), dFdy(at)).rgb;
+                if (all(greaterThanEqual(q,vec2(0))) && all(lessThan(q,vec2(1)))) {
+                    float t = smoothstep(.08,.3,d)*.9;
+                    col = mix(col, art, t); a = max(a, t); e += art*t*.2;
+                }
+            }
             vec4 m = canvas(vec2(p.x, hz-(p.y-hz)*1.5));
             float shine = m.a*uSolid*.42*(1.-d)*(1.-d);
             vec3 mirror = m.rgb*shine;
@@ -233,6 +247,17 @@ void main(){
             vec3 old = max(texelFetch(uPrev, ivec2(gl_FragCoord.xy), 0).rgb*uDecay-.004, 0.);
             e = max(e, old);
             col = max(col, old); a = max(a, max(old.r,max(old.g,old.b)));
+        }
+        vec2 w = floor(p-uCard.xy);
+        if (uCardShow>0. && all(greaterThanEqual(w,vec2(0))) && all(lessThan(w,uCard.zw))) {
+            vec4 l = texelFetch(uCredits, ivec2(w), 0); l.a *= uCardShow;
+            col = mix(col, l.rgb, l.a); a = mix(a, 1., l.a); e = mix(e, l.rgb*.15, l.a);
+        }
+    } else if (p.y >= uVizH+uStrip) {
+        vec2 w = floor(p-uWords.xy);
+        if (all(greaterThanEqual(w,vec2(0))) && all(lessThan(w,uWords.zw))) {
+            vec4 l = texelFetch(uLyric, ivec2(w), 0); l.a *= uWordsShow;
+            col = mix(col, l.rgb, l.a); a = mix(a, 1., l.a); e = l.rgb*l.a*.4;
         }
     } else {
         vec2 t = floor(vec2(p.x, p.y-uVizH)/uTextPx) - vec2(0,uTextY);
@@ -269,6 +294,7 @@ uniform vec4 uBtn;                   // window buttons: position and size in pix
 uniform float uBtnPx, uBtnShow;
 uniform vec2 uRes, uOuter;           // picture size, and whole window including the bezel
 uniform float uGlow, uTime, uLine, uBezel, uRound, uEdge, uBack;
+uniform float uPanel, uDial;         // width of the TV set's control panel on the right (0 = plain monitor), and how far the channel dial is turned
 uniform int uCrt, uSee;
 out vec4 color;
 float hash(vec2 p){ p = fract(p*vec2(123.34,456.21)); p += dot(p,p+45.32); return fract(p.x*p.y); }
@@ -286,6 +312,22 @@ float box(vec2 p, vec2 size, float r){
 float lit(vec2 p, vec2 size, float r){
     vec2 n = vec2(box(p+vec2(.5,0),size,r)-box(p-vec2(.5,0),size,r), box(p+vec2(0,.5),size,r)-box(p-vec2(0,.5),size,r));
     return dot(normalize(n+1e-5), normalize(vec2(-1,2)));
+}
+// A TV dial centred on 0 with radius r, over whatever is behind it. y points down.
+vec3 dial(vec3 under, vec2 p, float r, float turn){
+    float d = length(p), ang = atan(p.x,-p.y);
+    float tick = abs(fract(ang/6.2832*12.+.5)-.5)*6.2832/12.*d;              // the numbers' marks around it
+    under = mix(under, vec3(.75,.73,.66), clamp(max(r*.05,.6)-tick+.5,0.,1.)*step(r*1.14,d)*step(d,r*1.34));
+    under *= 1.-.6*(1.-smoothstep(r*.9,r*1.2,length(p-vec2(r*.08,r*.12))));  // shadow
+    float ridge = .5+.5*sin(ang*36.);
+    vec3 rim = vec3(.30,.30,.32)*(.6+.35*ridge)*(1.+.7*dot(p/max(d,.01),vec2(-.6,-.8)));
+    vec3 face = vec3(.62,.62,.64)*(1.+.22*cos(2.*ang+.8))*(1.+.15*dot(p/r,vec2(-.6,-.8)));   // brushed metal
+    vec2 h = mat2(cos(turn),-sin(turn),sin(turn),cos(turn))*p;               // the grip across the middle
+    float grip = box(h, vec2(r*.34,r*1.5), r*.12);
+    face = mix(face, vec3(.16,.16,.18)*(1.+.8*smoothstep(r*.02,-r*.12,abs(h.x)-r*.1)), clamp(.5-grip,0.,1.));
+    face = mix(face, vec3(.95,.93,.85), clamp(.5-box(h+vec2(0,r*.52), vec2(max(r*.08,1.2),r*.34), 0.),0.,1.));   // pointer
+    vec3 c = mix(face, rim, smoothstep(r*.8-.5,r*.8+.5,d));
+    return mix(under, c, clamp(r-d+.5,0.,1.));
 }
 void main(){
     vec2 f = gl_FragCoord.xy-uBezel, uv = f/uRes, mid = gl_FragCoord.xy-uOuter*.5;
@@ -319,6 +361,12 @@ void main(){
         // The monitor's plastic: raised at the outside, sloping down to the glass.
         float outside = -box(mid, uOuter, uRound), lip = uBezel*.38;
         vec3 plastic = vec3(.125,.13,.145)*(1.+.25*gl_FragCoord.y/uOuter.y) + (hash(gl_FragCoord.xy)-.5)*.012;
+        vec2 tl = vec2(gl_FragCoord.x, uOuter.y-gl_FragCoord.y);         // from the top left corner
+        if (uPanel>0.) {                 // woodgrain cabinet instead of plastic
+            float s = max(1., uBezel/14.), y = tl.y/s+2.5*sin(tl.x/s*.013)+1.2*sin(tl.x/s*.041+2.);
+            float grain = .5+.25*sin(y*.9)+.15*sin(y*2.3+1.)+.1*sin(y*5.1);
+            plastic = mix(vec3(.17,.085,.04), vec3(.36,.20,.10), grain)+(hash(floor(vec2(tl.x/s*.12,tl.y/s)))-.5)*.035;
+        }
         plastic += .16*lit(mid,uOuter,uRound)*(1.-smoothstep(0.,uBezel*.22,outside));
         float slope = 1.-smoothstep(lip*.8,lip,glass);
         plastic = mix(plastic, vec3(.055,.057,.065)*(1.-.75*lit((uv-.5)*uRes,uRes,uBezel*.9)), slope);
@@ -327,6 +375,17 @@ void main(){
         vec3 spill = soft(near,3.)*.5+soft(near,5.)*.7;
         plastic += spill*(slope*.55+.12)*exp(-max(glass,0.)/uBezel*1.6);
         plastic *= 1.-.7*exp(-max(glass,0.)/1.2);
+        if (uPanel>0.) {
+            vec2 size = vec2(uPanel-uBezel*.35, uOuter.y-uBezel*1.7), at = tl-vec2(uOuter.x-uBezel*.85-size.x*.5, uOuter.y*.5);
+            float d = box(at, size, uBezel*.3), r = min(size.x*.31, size.y*.125);
+            vec3 plate = vec3(.075,.075,.085)*(1.15-.3*at.y/size.y);
+            plate = dial(plate, at-vec2(0,-size.y*.31), r, uDial);
+            plate = dial(plate, at-vec2(0,-size.y*.31+r*3.05), r, -.7);
+            float gap = max(3., size.y*.03), top = -size.y*.31+r*4.9, bottom = size.y*.5-size.x*.14;   // speaker slots
+            if (at.y>top && at.y<bottom && abs(at.x)<size.x*.36) plate = mix(vec3(.015), vec3(.16,.16,.175), smoothstep(.45,.6,fract((at.y-top)/gap)));
+            plate += .10*step(-max(1.,uBezel*.07),d)*sign(-at.x*size.y-at.y*size.x);                   // edge catching the light
+            plastic = mix(plastic*(1.-.5*exp(-max(d,0.)/2.)), max(plate,0.), clamp(.5-d,0.,1.));
+        }
         float k = clamp(glass+.5, 0., 1.);
         col = mix(col, plastic, k); a = mix(a, 1., k);
       } else {                         // full screen: no surround, just the curved picture

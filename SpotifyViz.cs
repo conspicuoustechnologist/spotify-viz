@@ -435,6 +435,7 @@ class VizForm : Form {
         player = new Player(this, volume);
         playlist = new PlaylistForm(this, player, set, paths => Open(paths, true), i => { cap.Own = true; player.PlayAt(i); }, key => Do(key));
         playlist.ContextMenuStrip = ContextMenuStrip;
+        player.Changed += delegate { if (player.Files.Count == 0) cap.Own = false; };   // emptied the list: back to Spotify
         LocationChanged += delegate { playlist.Follow(); };
         SizeChanged += delegate { playlist.Follow(); };
         AllowDrop = true;
@@ -457,7 +458,7 @@ class VizForm : Form {
                 Frame();
             }
         };
-        Shown += delegate { if (set.List) { playlist.Open(); Activate(); } };
+        Shown += delegate { if (player.Files.Count == 0) player.Restore(ListFile); if (set.List) { playlist.Open(); Activate(); } };
         Application.Run(this);
     }
 
@@ -484,6 +485,8 @@ class VizForm : Form {
         using (var pick = new FolderBrowserDialog { Description = "Pick a folder of music", ShowNewFolderButton = false, SelectedPath = set.Music })
             if (pick.ShowDialog(this) == DialogResult.OK) { set.Music = pick.SelectedPath; set.Save(); Open(new[] { pick.SelectedPath }, false); }
     }
+
+    string ListFile { get { return System.IO.Path.Combine(System.IO.Path.GetDirectoryName(set.Path), "playlist.txt"); } }
 
     void TogglePlaylist() { if (playlist.Visible) playlist.Hide(); else playlist.Open(); }
 
@@ -665,12 +668,14 @@ class VizForm : Form {
         set.X = at.X; set.Y = at.Y;
         set.List = playlist.Visible || fullScreen && listWasOpen;   // full screen only hides it for now
         set.Save();
+        player.Save(ListFile);
         player.Close();
         base.OnFormClosing(e);
     }
 
     static int TextPx(int width) { return width < W * Block ? 1 : 2 + (width - W * Block) / 500; }
-    int StripFor(int width) { return set.Title ? TextPx(width) * 15 : 0; }
+    const int StripRows = 24;         // height of the title strip in text pixels; the title itself is 13
+    int StripFor(int width) { return set.Title ? TextPx(width) * StripRows : 0; }
     // Thickness of the CRT's plastic surround, which goes around the picture instead of over it.
     // Full screen doesn't get one.
     int BezelFor(int width) { return set.Crt ? Math.Max(9, Math.Min(44, 14 + (width - W * Block) / 48)) : 0; }
@@ -1004,7 +1009,7 @@ class VizForm : Form {
         scene.Set("uTextSize", textTex.W, textTex.H);
         scene.Set("uBars", barsX, barsY, gridW * block, gridH * block);
         scene.Set("uBlock", (double)block); scene.Set("uHorizon", (double)horizon); scene.Set("uVizH", (double)vizH);
-        scene.Set("uTextPx", (double)textPx); scene.Set("uScroll", Math.Floor(scroll));
+        scene.Set("uTextPx", (double)textPx); scene.Set("uTextY", (double)((StripRows - 13) / 2)); scene.Set("uScroll", Math.Floor(scroll));
         scene.Set("uTime", last % 3600); scene.Set("uRainT", rainTime);
         scene.Set("uDecay", set.Crt ? Math.Exp(-delta / 0.13) : 0.0);
         scene.Set("uRainPx", vizH >= 400 ? 2.0 : 1.0);

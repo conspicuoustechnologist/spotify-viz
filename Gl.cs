@@ -161,6 +161,7 @@ static class Shaders {
     public const string Scene = @"#version 330
 uniform sampler2D uCanvas, uText, uGlyph, uPrev, uLed, uCover;
 uniform vec4 uArt;                   // album art: slot width, gap around the frame, frame size, outline thickness, in pixels
+uniform float uTextY;                // where the title and timer start in their strip, in text pixels
 uniform float uLedW;                 // width of the LED timer in text pixels, 0 when there is none
 uniform vec2 uRes, uTextSize;
 uniform vec4 uBars;                  // canvas position and size in pixels
@@ -234,7 +235,7 @@ void main(){
             col = max(col, old); a = max(a, max(old.r,max(old.g,old.b)));
         }
     } else {
-        vec2 t = floor(vec2(p.x, p.y-uVizH)/uTextPx) - vec2(0,1);
+        vec2 t = floor(vec2(p.x, p.y-uVizH)/uTextPx) - vec2(0,uTextY);
         float ledX = uRes.x - uLedW*uTextPx, room = ledX - uArt.x, over = uTextSize.x*uTextPx - room, k = 0., s = 0.;
         if (p.x>=room && p.x<ledX) {
             vec2 q = floor(vec2(p.x-room, p.y-uVizH)) - vec2(uArt.y,0), i = q-uArt.w;

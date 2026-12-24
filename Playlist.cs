@@ -1,6 +1,7 @@
 // The playlist window: song list, play buttons and position slider, drawn in the visualizer's theme.
 // It paints itself with per-pixel transparency so the background can fade while the text stays readable.
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -24,7 +25,11 @@ class PlaylistForm : Form {
     Theme theme;
     double back = 1;                   // background opacity
     bool dirty = true, above;          // above = attached to the visualizer's top edge
-    int top, selected = -1, current = -1, version = -1;
+    int top, current = -1, version = -1, loads = -1;
+    readonly HashSet<int> picked = new HashSet<int>();
+    int selected = -1, anchor = -1;    // the row the keyboard is on, and the row a Shift selection starts from
+    int pressRow = -1, dropAt = -1, mouseY, scrolled = Environment.TickCount;   // dropAt = row that dragged songs would land in front of
+    bool pickOnRelease;
     Zone hover, held;
     bool moving;
     Point grab;
@@ -158,9 +163,18 @@ class PlaylistForm : Form {
     }
 
     void ScrollTo(int t) { top = Math.Max(0, Math.Min(MaxTop, t)); dirty = true; }
-    void Select(int i) {
+    // extend = Shift: everything from the anchor to here. toggle = Ctrl: add or remove just this row.
+    void Select(int i, bool extend = false, bool toggle = false) {
         if (player.Files.Count == 0) return;
         selected = Math.Max(0, Math.Min(player.Files.Count - 1, i));
+        if (extend && anchor >= 0) {
+            if (!toggle) picked.Clear();
+            for (int n = Math.Min(anchor, selected); n <= Math.Max(anchor, selected); n++) picked.Add(n);
+        } else {
+            if (!toggle) picked.Clear();
+            if (!picked.Add(selected)) picked.Remove(selected);
+            anchor = selected;
+        }
         ScrollTo(selected < top ? selected : selected >= top + Rows ? selected - Rows + 1 : top);
     }
 
@@ -178,7 +192,15 @@ class PlaylistForm : Form {
             grabTop = top; grabY = e.Y;
         } else if (held == Zone.List) {
             int i = top + (e.Y - ListTop) / row;
-            if (i < player.Files.Count) { Select(i); if (e.Clicks == 2) play(i); }
+            pressRow = -1;
+            if (i < player.Files.Count) {
+                bool shift = (ModifierKeys & Keys.Shift) != 0, ctrl = (ModifierKeys & Keys.Control) != 0;
+                // Pressing on a selected song might be the start of dragging the whole selection, so wait and see.
+                pickOnRelease = picked.Contains(i) && !shift && !ctrl;
+                if (!pickOnRelease) Select(i, shift, ctrl);
+                if (!shift && !ctrl) { pressRow = i; mouseY = grabY = e.Y; }   // a wobbly Ctrl-click must not move anything
+                if (e.Clicks == 2 && !shift && !ctrl) { pressRow = -1; Select(i); play(i); }
+            } else picked.Clear();
         } else if (held == Zone.None && !(viz.FullScreen && Attached)) { moving = true; grab = e.Location; }
         dirty = true;
     }
@@ -188,7 +210,17 @@ class PlaylistForm : Form {
         if (moving) { var p = PointToScreen(e.Location); MoveTo(new Point(p.X - grab.X, p.Y - grab.Y)); return; }
         if (held == Zone.Seek) { wanted = SeekAt(e.X); dirty = true; return; }
         if (held == Zone.Scroll) { ScrollTo(grabTop + (int)((long)MaxTop * (e.Y - grabY) / Math.Max(1, ScrollBox.Height - Thumb.Height))); return; }
+        if (held == Zone.List) {
+            mouseY = e.Y;
+            if (pressRow >= 0 && (dropAt >= 0 || Math.Abs(e.Y - grabY) > row / 3)) AimDrop();
+            return;
+        }
         SetHover(At(e.Location));
+    }
+    void AimDrop() {
+        int line = Math.Max(0, Math.Min(Rows, (int)Math.Round((mouseY - ListTop) / (double)row)));
+        dropAt = Math.Min(player.Files.Count, top + line);
+        dirty = true;
     }
     protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); SetHover(Zone.None); }
     void SetHover(Zone z) {
@@ -205,6 +237,13 @@ class PlaylistForm : Form {
         held = Zone.None;
         dirty = true;
         if (moving) { moving = false; Remember(); return; }
+        if (was == Zone.List) {
+            int row = pressRow, to = dropAt;
+            pressRow = dropAt = -1;
+            if (row >= 0 && to >= 0) MovePicked(to);
+            else if (row >= 0 && pickOnRelease) Select(row);
+            return;
+        }
         if (was == Zone.Seek) { player.Seek(wanted * length); position = wanted * length; polled = Environment.TickCount + 200; return; }
         if (was != At(e.Location)) return;
         switch (was) {
@@ -216,26 +255,54 @@ class PlaylistForm : Form {
         }
     }
 
+    void MovePicked(int to) {
+        int count = picked.Count, start = player.Move(picked, to);
+        picked.Clear();
+        for (int i = 0; i < count; i++) picked.Add(start + i);
+        selected = anchor = start;
+        dirty = true;
+    }
+
+    void RemovePicked() {
+        if (picked.Count == 0) return;
+        int first = player.Files.Count;
+        foreach (int i in picked) first = Math.Min(first, i);
+        player.Remove(new HashSet<int>(picked));
+        picked.Clear();
+        selected = anchor = -1;
+        Select(first);
+    }
+
     protected override void OnMouseWheel(MouseEventArgs e) { ScrollTo(top - Math.Sign(e.Delta) * 3); }
 
     // Anything the list doesn't use goes to the visualizer, so its shortcuts work from here too.
     protected override bool ProcessCmdKey(ref Message msg, Keys key) {
         switch (key) {
-            case Keys.Up: Select(selected - 1); return true;
-            case Keys.Down: Select(selected + 1); return true;
+            case Keys.Up: case Keys.Up | Keys.Shift: Select(selected - 1, key != Keys.Up); return true;
+            case Keys.Down: case Keys.Down | Keys.Shift: Select(selected + 1, key != Keys.Down); return true;
+            case Keys.A | Keys.Control: for (int i = 0; i < player.Files.Count; i++) picked.Add(i); dirty = true; return true;
             case Keys.PageUp: Select(selected - Rows); return true;
             case Keys.PageDown: Select(selected + Rows); return true;
             case Keys.Home: Select(0); return true;
             case Keys.End: Select(player.Files.Count - 1); return true;
             case Keys.Enter: if (selected >= 0) play(selected); return true;
-            case Keys.Delete: player.Remove(selected); return true;
+            case Keys.Delete: RemovePicked(); return true;
         }
         return command(key) || base.ProcessCmdKey(ref msg, key);
     }
 
     void Sync() {
-        if (version != player.Version) { version = player.Version; selected = Math.Min(selected, player.Files.Count - 1); ScrollTo(top); }
-        if (current != player.Index) { current = player.Index; Select(current); }
+        if (version != player.Version) { 
+            version = player.Version;
+            pressRow = dropAt = -1;                         // the rows changed, so drop any drag in progress
+            int count = player.Files.Count;
+            if (loads != player.Loads) { loads = player.Loads; picked.Clear(); anchor = -1; }
+            picked.RemoveWhere(i => i >= count);
+            selected = Math.Min(selected, count - 1); anchor = Math.Min(anchor, count - 1);
+            ScrollTo(top);
+        }
+        // Follow the song that's playing, unless that would lose a selection someone is working on.
+        if (current != player.Index) { current = player.Index; if (picked.Count <= 1 && pressRow < 0 && current >= 0) Select(current); }
         dirty = true;
     }
 
@@ -250,8 +317,13 @@ class PlaylistForm : Form {
             double p = player.Position, n = player.Length;
             if ((int)p != (int)position || n != length || Fill(p, n) != Fill(position, length)) dirty = true;
             position = p; length = n;
-            string text = "Playlist: song " + (player.Index + 1) + " of " + player.Files.Count + ", " + (player.Playing ? "playing " : "stopped ") + Clock(position) + " of " + Clock(length);
+            string text = "Playlist: song " + (player.Index + 1) + " of " + player.Files.Count + (picked.Count > 1 ? " (" + picked.Count + " selected)" : "") + ", " + (player.Playing ? "playing " : "stopped ") + Clock(position) + " of " + Clock(length);
             if (Text != text) Text = text;
+        }
+        if (dropAt >= 0 && Environment.TickCount - scrolled >= 60 && (mouseY < ListTop || mouseY > ListBox.Bottom)) {
+            scrolled = Environment.TickCount;               // dragging past the end scrolls the list
+            ScrollTo(top + (mouseY < ListTop ? -1 : 1));
+            AimDrop();
         }
         if (dirty) Draw();
     }
@@ -355,9 +427,11 @@ class PlaylistForm : Form {
                 for (int n = 0; n < Rows && top + n < player.Files.Count; n++) {
                     int i = top + n;
                     var r = new RectangleF(list.X, list.Y + n * row, list.Width, row);
-                    if (i == selected) FillRound(g, Rgb(Theme.Mix(theme.Back, theme.Accent2, .45), Math.Max(back, .35)), r, pad);
+                    if (picked.Contains(i)) FillRound(g, Rgb(Theme.Mix(theme.Back, theme.Accent2, .45), Math.Max(back, .35)), r, pad);
                     Write(g, (i + 1) + ". " + Path.GetFileNameWithoutExtension(player.Files[i]), r, i == player.Index ? Theme.Mix(theme.Peak, 0xFFFFFF, .5) : theme.Accent, left);
                 }
+                if (dropAt >= 0)
+                    using (var pen = new Pen(Rgb(theme.Peak, 1), Math.Max(2, row / 9))) { float ly = list.Y + (dropAt - top) * row; g.DrawLine(pen, list.X, ly, list.Right, ly); }
                 if (MaxTop > 0) {
                     FillRound(g, Rgb(theme.Dots, back), ScrollBox, BarWidth);
                     FillRound(g, Rgb(hover == Zone.Scroll || held == Zone.Scroll ? theme.Accent : theme.Accent2, Math.Max(back, .5)), Thumb, BarWidth);

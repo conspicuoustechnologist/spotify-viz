@@ -14,7 +14,7 @@ A Winamp-style spectrum analyzer for Windows. It listens only to Spotify, or pla
 - Shows the artist, title and album, with the album cover and an LED timer. Click the timer to switch between time played and time left.
 - Plays MP3, WMA, M4A, AAC, FLAC, WAV and OGG files from a simple playlist
 - Ignores every other app, so notifications and browser tabs don't move the bars
-- Remembers your settings
+- Remembers your settings and your playlist
 
 It needs no Spotify login or API key. It reads the audio Windows is already playing, and nothing is recorded or sent anywhere.
 
@@ -30,7 +30,7 @@ Run `SpotifyViz.exe` and play something. There is nothing to install. The app is
 
 ## Playing your own music
 
-Drop files or a folder on the window, or right-click and pick "Open files" or "Open folder". That starts a new list. Drop onto the playlist window to add to the list instead. Double-click a song to play it, and press `Delete` to take one off the list. "Back to Spotify" in the right-click menu switches back.
+Drop files or a folder on the window, or right-click and pick "Open files" or "Open folder". That starts a new list. Drop onto the playlist window to add to the list instead. Double-click a song to play it, and press `Delete` to take songs off the list (the files stay where they are). Use `Ctrl` or `Shift` to select several, and drag them to change the order. "Back to Spotify" in the right-click menu switches back.
 
 The playlist sticks to the visualizer and uses the same theme and see-through setting. It has its own size, so drag its edges to resize it. Drag it away by the empty space at the top to make it float, and drag it back to the top or bottom edge to attach it again. Drag the slider to move around in the song.
 

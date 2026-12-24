@@ -17,12 +17,13 @@ class Player {
     readonly Control ui;
     readonly object gate = new object();
     public readonly List<string> Files = new List<string>();
-    public int Index = -1, Version;     // Version goes up whenever the list changes
+    public int Index = -1, Version, Loads;     // Version goes up whenever the list changes, Loads when a new one replaces it
     public volatile TrackInfo Info = new TrackInfo();
     public event Action Changed;
     volatile bool playing;
     volatile int turn, loaded;         // which song was asked for, and which one the player holds
     int failures;
+    bool restored;                     // the list came from last time and nothing has played yet
 
     public Player(Control ui, double volume) {
         this.ui = ui;
@@ -62,7 +63,7 @@ class Player {
     static bool IsMusic(string path) { return Array.IndexOf(Types, Path.GetExtension(path).ToLowerInvariant()) >= 0; }
 
     public void Load(List<string> files, bool add) {
-        if (!add) Files.Clear();
+        if (!add) { Files.Clear(); Loads++; }
         int first = Files.Count;
         Files.AddRange(files);
         Version++;
@@ -72,9 +73,30 @@ class Player {
 
     public void PlayAt(int i) { failures = 0; Go(i); }
 
+    // The list is kept between runs: the current song's number, then one path per line.
+    public void Save(string file) {
+        var lines = new List<string>(Files);
+        lines.Insert(0, Index.ToString());
+        try { File.WriteAllLines(file, lines); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+    }
+    // Brings the list back without playing it. Play picks up at the same song.
+    public void Restore(string file) {
+        string[] lines;
+        try { lines = File.ReadAllLines(file); } catch (IOException) { return; } catch (UnauthorizedAccessException) { return; }
+        int i;
+        if (lines.Length < 2 || !int.TryParse(lines[0], out i)) return;
+        Files.AddRange(new ArraySegment<string>(lines, 1, lines.Length - 1));
+        Index = Math.Max(0, Math.Min(Files.Count - 1, i));
+        loaded = -1;
+        restored = true;
+        Version++;
+        Raise();
+    }
+
     void Go(int i) {
         if (i < 0 || i >= Files.Count) return;
         Index = i;
+        restored = false;
         playing = true;
         string path = Files[i];
         int mine;
@@ -116,7 +138,7 @@ class Player {
 
     public void Toggle() {
         if (Files.Count == 0) return;
-        if (!playing && loaded < 0) { PlayAt(Index + 1 < Files.Count ? Index : 0); return; }
+        if (!playing && loaded < 0) { PlayAt(restored || Index + 1 < Files.Count ? Index : 0); return; }
         lock (gate) { playing = !playing; if (playing) media.Play(); else media.Pause(); }
         Raise();
     }
@@ -129,12 +151,46 @@ class Player {
     public void Resume() { if (!playing) Toggle(); }
     public void Skip(int by) { if (Files.Count > 0) PlayAt(Math.Max(0, Math.Min(Files.Count - 1, Index + by))); }
 
-    public void Remove(int i) {
-        if (i < 0 || i >= Files.Count || i == Index) return;               // the current song stays
-        Files.RemoveAt(i);
+    // Takes songs off the list (never off the disk). If the current one goes, the next one left takes over.
+    public void Remove(ICollection<int> rows) {
+        if (rows.Count == 0) return;
+        bool lost = rows.Contains(Index), was = playing;
+        int next = 0;
+        var kept = new List<string>();
+        for (int i = 0; i < Files.Count; i++) {
+            if (i == Index) next = kept.Count;
+            if (!rows.Contains(i)) kept.Add(Files[i]);
+        }
+        Files.Clear();
+        Files.AddRange(kept);
         Version++;
-        if (i < Index) Index--;
+        if (!lost) Index = next;
+        else if (was && next < Files.Count) { PlayAt(next); return; }
+        else {
+            lock (gate) { turn++; loaded = -1; playing = false; media.Pause(); }
+            Index = Math.Min(next, Files.Count - 1);
+            restored = Index >= 0;
+            Info = new TrackInfo { Text = Index < 0 ? "" : Path.GetFileNameWithoutExtension(Files[Index]) };
+        }
         Raise();
+    }
+
+    // Moves songs so they sit together, in order, in front of the row "before". Returns where they start.
+    public int Move(ICollection<int> rows, int before) {
+        var order = new List<int>();
+        var moved = new List<int>(rows);
+        moved.Sort();
+        for (int i = 0; i < before; i++) if (!rows.Contains(i)) order.Add(i);
+        int start = order.Count;
+        order.AddRange(moved);
+        for (int i = before; i < Files.Count; i++) if (!rows.Contains(i)) order.Add(i);
+        var files = order.ConvertAll(i => Files[i]);
+        Index = order.IndexOf(Index);
+        Files.Clear();
+        Files.AddRange(files);
+        Version++;
+        Raise();
+        return start;
     }
 
     void Raise() { if (Changed != null) Changed(); }

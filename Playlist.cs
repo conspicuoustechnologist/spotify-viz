@@ -12,7 +12,7 @@ using System.Windows.Forms;
 class PlaylistForm : Form {
     enum Zone { None, Previous, Play, Next, Open, Close, Seek, Scroll, List }
     static readonly string[] Tips = { "", "Previous", "Play / pause", "Next", "Open files", "Hide playlist", "", "", "" };
-    const int Snap = 18, Grip = 6;
+    const int Snap = 18;
 
     readonly Player player;
     readonly Settings set;
@@ -64,7 +64,7 @@ class PlaylistForm : Form {
 
     void Dress() {
         console = set.Crt;
-        MinimumSize = new Size(120, ListTop + row * 2 + pad + Front);
+        MinimumSize = new Size(120 + Rim * 2, ListTop + row * 2 + pad + Front);
         if (theme != null) { Follow(); ScrollTo(top); }
     }
 
@@ -140,18 +140,20 @@ class PlaylistForm : Form {
 
     // ---- Layout ----
 
-    Rectangle SeekBox { get { return new Rectangle(pad * 2, pad, Width - pad * 4, row); } }
-    int ButtonTop { get { return pad + row; } }
+    int Rim { get { return console ? row * 5 / 8 : 0; } }                 // the console's frame, wide enough to grab
+    int Grip { get { return console ? Rim : 6; } }                       // how close to an edge resizes
+    Rectangle SeekBox { get { return new Rectangle(Rim + pad * 2, Rim + pad, Width - Rim * 2 - pad * 4, row); } }
+    int ButtonTop { get { return Rim + pad + row; } }
     int ButtonHeight { get { return console ? button * 2 : button; } }   // the console has a switch above each label
     int Front { get { return console ? row * 3 / 2 : 0; } }              // its wooden front
     int ListTop { get { return ButtonTop + ButtonHeight + pad; } }
     Rectangle ButtonBox(Zone z) {
-        int x = z == Zone.Close ? Width - pad - button : pad + (z - Zone.Previous) * button;
+        int x = z == Zone.Close ? Width - Rim - pad - button : Rim + pad + (z - Zone.Previous) * button;
         return new Rectangle(x, ButtonTop, button, ButtonHeight);
     }
     int BarWidth { get { return row / 2; } }
-    Rectangle ListBox { get { return new Rectangle(pad, ListTop, Width - pad * 3 - BarWidth, Height - ListTop - pad - Front); } }
-    Rectangle ScrollBox { get { return new Rectangle(Width - pad - BarWidth, ListTop, BarWidth, Height - ListTop - pad - Front); } }
+    Rectangle ListBox { get { return new Rectangle(Rim + pad, ListTop, Width - Rim * 2 - pad * 3 - BarWidth, Height - ListTop - pad - Front); } }
+    Rectangle ScrollBox { get { return new Rectangle(Width - Rim - pad - BarWidth, ListTop, BarWidth, Height - ListTop - pad - Front); } }
     int Rows { get { return Math.Max(1, ListBox.Height / row); } }
     int MaxTop { get { return Math.Max(0, player.Files.Count - Rows); } }
     Rectangle Thumb {
@@ -413,8 +415,20 @@ class PlaylistForm : Form {
         g.SmoothingMode = SmoothingMode.None;
         using (var dark = new SolidBrush(Rgb(0x070707, back)))
         using (var light = new SolidBrush(Rgb(0x2B2B2B, back)))
-            for (int y = 2; y < ListTop - pad / 2; y += 4) { g.FillRectangle(dark, 0, y, Width, 1); g.FillRectangle(light, 0, y + 1, Width, 1); }
+            for (int y = Rim + 2; y < ListTop - pad / 2; y += 4) { g.FillRectangle(dark, Rim, y, Width - Rim * 2, 1); g.FillRectangle(light, Rim, y + 1, Width - Rim * 2, 1); }
         int h = Front - pad / 2;
+        // The raised frame: lit from the top left, with a groove where it meets the inside.
+        int floor = Height - h - 2, inside = Width - Rim * 2;
+        using (var face = new SolidBrush(Rgb(0x2C2C2E, Math.Max(back, .35)))) {
+            g.FillRectangle(face, 0, 0, Width, Rim); g.FillRectangle(face, 0, Rim, Rim, floor - Rim); g.FillRectangle(face, Width - Rim, Rim, Rim, floor - Rim);
+        }
+        using (var lit = new Pen(Rgb(0x6A6A6E, Math.Max(back, .35))))
+        using (var shade = new Pen(Rgb(0x050505, Math.Max(back, .35)))) {
+            g.DrawLine(lit, 0, 1, Width, 1); g.DrawLine(lit, 1, 0, 1, floor);
+            g.DrawLine(shade, Width - 2, 0, Width - 2, floor);
+            g.DrawRectangle(shade, Rim - 1, Rim - 1, inside + 1, floor - Rim);
+            g.DrawLine(lit, Width - Rim + 1, Rim, Width - Rim + 1, floor);
+        }
         if (wood == null || wood.Width != Width || wood.Height != h) {
             if (wood != null) wood.Dispose();
             wood = Grain(Width, h);
@@ -426,7 +440,7 @@ class PlaylistForm : Form {
         using (var gap = new SolidBrush(Rgb(0x000000, back))) g.FillRectangle(gap, 0, Height - h - 2, Width, 2);
         g.ResetClip();
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        using (var line = Round(new RectangleF(pad / 2f, ButtonTop - 1.5f, Width - pad, ButtonHeight + 3), pad))
+        using (var line = Round(new RectangleF(Rim + pad / 2f, ButtonTop - 1.5f, inside - pad, ButtonHeight + 3), pad))
         using (var pen = new Pen(Rgb(Orange, Math.Max(back, .5)))) g.DrawPath(pen, line);
     }
 

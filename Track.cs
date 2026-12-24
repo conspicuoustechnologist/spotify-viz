@@ -49,14 +49,34 @@ class TrackWatcher {
         }
     }
 
+    readonly AutoResetEvent wake = new AutoResetEvent(false);
+
+    static GlobalSystemMediaTransportControlsSession Spotify(GlobalSystemMediaTransportControlsSessionManager manager) {
+        GlobalSystemMediaTransportControlsSession spotify = null;
+        foreach (var s in manager.GetSessions())
+            if (s.SourceAppUserModelId.IndexOf("spotify", StringComparison.OrdinalIgnoreCase) >= 0) spotify = s;
+        return spotify;
+    }
+
+    // Pauses or resumes Spotify, the same way the play key on a keyboard does.
+    public void Toggle() {
+        ThreadPool.QueueUserWorkItem(delegate {
+            try {
+                var spotify = Spotify(Wait(GlobalSystemMediaTransportControlsSessionManager.RequestAsync()));
+                if (spotify == null) return;
+                Wait(spotify.TryTogglePlayPauseAsync());
+                Thread.Sleep(200);
+                wake.Set();                                                // so the timer and lyrics stop right away too
+            } catch (Exception e) { Error = e.Message; }
+        });
+    }
+
     void Watch() {
         var manager = Wait(GlobalSystemMediaTransportControlsSessionManager.RequestAsync());
         string shown = null;
         int artTries = 0;
         while (true) {
-            GlobalSystemMediaTransportControlsSession spotify = null;
-            foreach (var s in manager.GetSessions())
-                if (s.SourceAppUserModelId.IndexOf("spotify", StringComparison.OrdinalIgnoreCase) >= 0) spotify = s;
+            var spotify = Spotify(manager);
             if (spotify == null) { Current = new TrackInfo(); Time = new Timing(); shown = null; }
             else {
                 var line = spotify.GetTimelineProperties();
@@ -75,7 +95,7 @@ class TrackWatcher {
                     Current = info;
                 }
             }
-            Thread.Sleep(1000);
+            wake.WaitOne(1000);
         }
     }
 

@@ -333,6 +333,7 @@ class Theme {
 class Settings {
     public bool Led, Crt, Grid, Rain, Title, See, TimeLeft, List, Lyrics, Mtv, OnTop = true;
     public int Clear = 50;            // how see-through see-through mode is, percent
+    public int TvW, TvH;              // picture size of the TV set, which can be any shape; 0 = same as without the TV
     public int Theme, Scale = 6, X = int.MinValue, Y;
     public int Attach = 1, ListW = 462, ListH = 300, ListX, ListY, ListOff;   // playlist: 0 = floating, 1 = below the visualizer, 2 = above; ListOff = how far right of its left edge
     public string Path, Music = "";    // Music: last folder opened
@@ -394,17 +395,25 @@ class VizForm : Form {
     string drawnText, timer = "", drawnTimer;
     int ledW;                         // LED timer width in text pixels
     bool timerPressed;
+    bool mayDrag, onBars;             // the mouse is down and hasn't moved yet, and whether that was on the bars
+    Point downAt;
+    double pauseAt = -1, pausedAt = -10, menuClosed = -10;   // when a click will pause the song, when one last did, and when the menu last closed
     byte[] drawnArt;
     int coverPx, artW;                // size of the cover inside its outline, and the room it takes up
 
     IntPtr dc, rc;
     Program scene, finish;
-    Texture canvasTex, textTex, glyphTex, sceneTex, buttonTex, ledTex, coverTex, lyricTex, creditTex, floorTex;
+    Texture canvasTex, textTex, glyphTex, sceneTex, buttonTex, ledTex, coverTex, lyricTex, creditTex, floorTex, badgeTex;
     const int Cell = 11;              // window buttons are 11x11 pixel art: minimize, full screen, close
     double buttonShow, mouseMovedAt = -10;
     Point mouseWas;
     Rectangle words;                  // where the lyrics are in the picture; empty when there are none
     string drawnWords;
+    double glitchAt = -1, glitchFrom = -100;   // when the CRT next acts up, and when it last started to
+    bool degauss;                     // that one was a degauss, not static
+    public int ForceGlitch;           // testing only: every few seconds, 1 = static, 2 = degauss
+    Rectangle plate;                  // the TV's nameplate
+    int plateFor;
     bool crtForMtv;                   // MTV mode turned CRT on by itself
     double dial;                      // the TV's channel knob, in radians
     int channel;
@@ -453,7 +462,7 @@ class VizForm : Form {
         SetStyle(ControlStyles.Opaque | ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint, true);
         TopMost = set.OnTop;
         set.Scale = Math.Max(MinScale, Math.Min(MaxScale, set.Scale));
-        ClientSize = WindowSize(set.Scale);
+        ClientSize = WindowSize();
         StartPosition = FormStartPosition.CenterScreen;
         if (set.X != int.MinValue) {
             var spot = new Rectangle(set.X, set.Y, ClientSize.Width, ClientSize.Height);
@@ -563,7 +572,7 @@ class VizForm : Form {
         };
         menu.Items.Add(amount);
         menu.Items.Add(new ToolStripControlHost(slider) { AutoSize = false, Size = new Size(200, 30) });
-        menu.Closed += delegate { set.Save(); };
+        menu.Closed += delegate { set.Save(); menuClosed = clock.Elapsed.TotalSeconds; };
         menu.Items.Add(new ToolStripSeparator());
         var top = new ToolStripMenuItem("Always on top", null, delegate { TopMost = set.OnTop = !set.OnTop; set.Save(); });
         menu.Items.Add(top);
@@ -608,11 +617,12 @@ class VizForm : Form {
             case Keys.Left: case Keys.Right:
                 if (player.Files.Count > 0) { cap.Own = true; player.Skip(key == Keys.Left ? -1 : 1); }
                 return true;
+            case Keys.D: if (set.Crt) { degauss = !degauss; glitchFrom = last; } return true;   // see a CRT glitch now: degauss, then static, in turn
             case Keys.F11: ToggleFullScreen(); return true;
             case Keys.Escape: if (fullScreen) ToggleFullScreen(); return true;
             case Keys.T: set.Theme = (set.Theme + 1) % Theme.All.Length; break;
             case Keys.B: set.Led = !set.Led; break;
-            case Keys.L: set.Lyrics = !set.Lyrics; if (!fullScreen) ClientSize = WindowSize(set.Scale); break;
+            case Keys.L: set.Lyrics = !set.Lyrics; if (!fullScreen) ClientSize = WindowSize(); break;
             case Keys.R: set.Rain = !set.Rain; break;
             case Keys.G: set.Grid = !set.Grid; break;
             case Keys.M: case Keys.C:
@@ -624,10 +634,10 @@ class VizForm : Form {
                     else if (!set.Mtv && crtForMtv) set.Crt = crtForMtv = false;
                 }
                 int moved = before - Bezel;     // grow outward so the picture stays put
-                if (!fullScreen) Bounds = new Rectangle(new Point(Left + moved, Top + moved), WindowSize(set.Scale));
+                if (!fullScreen) Bounds = new Rectangle(new Point(Left + moved, Top + moved), WindowSize());
                 break;
             case Keys.S: set.See = !set.See; if (fullScreen) Bounds = FullBounds(); break;
-            case Keys.N: set.Title = !set.Title; if (!fullScreen) ClientSize = WindowSize(set.Scale); break;
+            case Keys.N: set.Title = !set.Title; if (!fullScreen) ClientSize = WindowSize(); break;
             default: return false;
         }
         set.Save();
@@ -649,11 +659,29 @@ class VizForm : Form {
         if (timerPressed) return;
         wordsPressed = OnWords(e.Location);
         if (wordsPressed) return;
-        if (e.Clicks == 2) { ToggleFullScreen(); return; }
-        if (fullScreen) return;
+        double now = clock.Elapsed.TotalSeconds;
+        if (e.Clicks == 2) {
+            // The first click of a double-click isn't a pause. If it already paused, undo that.
+            if (pauseAt < 0 && now - pausedAt < .6) PlayPause();
+            pauseAt = pausedAt = -10;
+            if (Panel > 0 && !new Rectangle(new Point(Bezel, Bezel), Inner).Contains(e.Location)) StandardTv(); else ToggleFullScreen();
+            return;
+        }
+        mayDrag = true;
+        downAt = e.Location;
+        onBars = new Rectangle(Bezel, Bezel, Inner.Width, vizH).Contains(e.Location) && now - menuClosed > .3;   // a click that only closes the menu doesn't count
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e) {
+        base.OnMouseMove(e);
+        if (!mayDrag || Math.Abs(e.X - downAt.X) < 4 && Math.Abs(e.Y - downAt.Y) < 4) return;
+        mayDrag = false;
+        if (fullScreen || e.Button != MouseButtons.Left) return;
         ReleaseCapture();
         SendMessage(Handle, 0xA1, (IntPtr)2, IntPtr.Zero); // drag as if by the title bar
     }
+
+    void PlayPause() { if (cap.Own) player.Toggle(); else track.Toggle(); }
 
     protected override void OnMouseUp(MouseEventArgs e) {
         int hit = e.Button == MouseButtons.Left ? ButtonAt(e.Location) : -1;
@@ -667,6 +695,8 @@ class VizForm : Form {
         timerPressed = false;
         if (wordsPressed && OnWords(e.Location)) wordsGoal = TopRow(wordsGoal + LyricRows);   // on to the next lines
         wordsPressed = false;
+        if (mayDrag && onBars && e.Button == MouseButtons.Left) pauseAt = clock.Elapsed.TotalSeconds + .25;   // wait a moment, in case it's a double-click
+        mayDrag = false;
         base.OnMouseUp(e);
     }
 
@@ -741,20 +771,58 @@ class VizForm : Form {
     // Thickness of the CRT's plastic surround, which goes around the picture instead of over it.
     // Full screen doesn't get one.
     int BezelFor(int width) { return set.Crt ? Math.Max(9, Math.Min(44, 14 + (width - W * Block) / 48)) : 0; }
-    int Bezel { get { return fullScreen ? 0 : BezelFor(W * set.Scale); } }
+    int Bezel { get { return fullScreen ? 0 : BezelFor(PicW); } }
     // MTV mode turns the frame into a TV set, with a panel of knobs on the right.
-    int PanelFor(int width) { return set.Crt && set.Mtv ? Math.Max(36, width * 18 / 100) : 0; }
-    int Panel { get { return fullScreen ? 0 : PanelFor(W * set.Scale); } }
-    Size Inner { get { int b = Bezel * 2; return new Size(Math.Max(1, ClientSize.Width - b - Panel), Math.Max(1, ClientSize.Height - b)); } }
-    Size WindowSize(int scale) {
-        int w = W * scale, b = BezelFor(w) * 2;
-        return new Size(w + b + PanelFor(w), H * scale + StripFor(w) + LyricsFor(w) + b);
+    bool Tv { get { return set.Crt && set.Mtv; } }
+    int PanelFor(int width, int height) { return Tv ? Math.Max(36, Math.Min(width * 18 / 100, height * 8 / 10)) : 0; }
+    int Panel { get { return fullScreen ? 0 : PanelFor(PicW, PicH); } }
+    // The TV is a bit taller below the screen, to fit its nameplate.
+    int ChinFor(int width) { return Tv ? Math.Max(12, Math.Min(48, width / 32)) : 0; }
+    int Chin { get { return fullScreen ? 0 : ChinFor(PicW); } }
+    // Size of the bars' part of the window.
+    int PicW { get { return Tv && set.TvW > 0 ? Math.Max(W * MinScale, Math.Min(W * MaxScale, set.TvW)) : W * set.Scale; } }
+    int PicH { get { return Tv && set.TvH > 0 ? Math.Max(H * MinScale, Math.Min(W * MaxScale, set.TvH)) : H * set.Scale; } }
+    Size Inner { get { int b = Bezel * 2; return new Size(Math.Max(1, ClientSize.Width - b - Panel), Math.Max(1, ClientSize.Height - b - Chin)); } }
+    Size WindowSize() {
+        int w = PicW, h = PicH;
+        return new Size(w + BezelFor(w) * 2 + PanelFor(w, h), h + Extra(w));
+    }
+    // Height of everything that isn't bars.
+    int Extra(int width) { return StripFor(width) + LyricsFor(width) + BezelFor(width) * 2 + ChinFor(width); }
+
+    // Double-clicking the TV itself, not the picture, brings back a normal 4:3 set, centered where it was.
+    void StandardTv() {
+        set.TvW = 640;
+        set.TvH = 480 - StripFor(640) - LyricsFor(640);
+        var size = WindowSize();
+        var area = Screen.FromControl(this).WorkingArea;
+        Bounds = new Rectangle(new Point(Math.Max(area.Left, Math.Min(area.Right - size.Width, Left + (Width - size.Width) / 2)),
+            Math.Max(area.Top, Math.Min(area.Bottom - size.Height, Top + (Height - size.Height) / 2))), size);
+        set.Save();
+    }
+
+    // Fits the TV's picture to a window of this size.
+    void FitTv(int width, int height) {
+        int w = W * MinScale, over = W * MaxScale + 1;                      // w always fits, over never does
+        while (over - w > 1) {
+            int mid = (w + over) / 2;
+            if (mid + BezelFor(mid) * 2 + PanelFor(mid, height - Extra(mid)) <= width) w = mid; else over = mid;
+        }
+        set.TvW = w;
+        set.TvH = Math.Max(H * MinScale, height - Extra(w));
     }
 
     void Rescale(int d) {
         if (fullScreen) return;
-        set.Scale = Math.Max(MinScale, Math.Min(MaxScale, set.Scale + d));
-        ClientSize = WindowSize(set.Scale);
+        if (Tv) {                                                          // keeps whatever shape it has
+            int w = PicW, h = PicH, to = Math.Max(W * MinScale, Math.Min(W * MaxScale, w + d * W));
+            set.TvW = to;
+            set.TvH = Math.Max(H * MinScale, (int)Math.Round(h * (double)to / w));
+            var size = WindowSize();
+            var most = Screen.FromControl(this).WorkingArea.Size;
+            if (d > 0 && (size.Width > most.Width || size.Height > most.Height)) { set.TvW = w; set.TvH = h; }   // as big as the screen allows
+        } else set.Scale = Math.Max(MinScale, Math.Min(MaxScale, set.Scale + d));
+        ClientSize = WindowSize();
         set.Save();
     }
 
@@ -771,7 +839,7 @@ class VizForm : Form {
         fullScreen = !fullScreen;
         if (fullScreen) { windowedAt = Location; Bounds = FullBounds(); }
         else {
-            Bounds = new Rectangle(windowedAt, WindowSize(set.Scale));
+            Bounds = new Rectangle(windowedAt, WindowSize());
             if (listWasOpen && !playlist.Visible) { playlist.Open(); Activate(); }
         }
     }
@@ -781,6 +849,7 @@ class VizForm : Form {
     }
 
     protected override void WndProc(ref Message m) {
+        if (m.Msg == 0xA3 && Panel > 0) { StandardTv(); return; }          // double-click on the TV's resizing edge
         base.WndProc(ref m);
         if (fullScreen) return;
         if (m.Msg == 0x84) {          // WM_NCHITTEST: make the edges and corners grabbable
@@ -792,15 +861,18 @@ class VizForm : Form {
             bool onTimer = TimerBox.Contains(p) && p.X < ClientSize.Width - 3 && p.Y < ClientSize.Height - 3;
             if ((row != 1 || col != 1) && ButtonAt(p) < 0 && !onTimer)
                 m.Result = (IntPtr)new[] { 13, 12, 14, 10, 1, 11, 16, 15, 17 }[row * 3 + col];
-        } else if (m.Msg == 0x214) {  // WM_SIZING: snap to whole pixel sizes and keep the shape
+        } else if (m.Msg == 0x214) {  // WM_SIZING: snap to whole pixel sizes and keep the shape, except for the TV
             int edge = m.WParam.ToInt32();
             int l = Marshal.ReadInt32(m.LParam, 0), t = Marshal.ReadInt32(m.LParam, 4);
             int r = Marshal.ReadInt32(m.LParam, 8), b = Marshal.ReadInt32(m.LParam, 12);
-            int rim = Bezel * 2;
-            double sx = (r - l - rim) / (W * (PanelFor(100000) / 100000.0 + 1)), sy = (b - t - rim - StripFor(W * set.Scale) - LyricsFor(W * set.Scale)) / (double)H;
-            double want = edge <= 2 ? sx : edge == 3 || edge == 6 ? sy : Math.Max(sx, sy);
-            set.Scale = Math.Max(MinScale, Math.Min(MaxScale, (int)Math.Round(want)));
-            var size = WindowSize(set.Scale);
+            if (Tv) FitTv(r - l, b - t);
+            else {
+                int rim = Bezel * 2;
+                double sx = (r - l - rim) / (double)W, sy = (b - t - rim - StripFor(W * set.Scale) - LyricsFor(W * set.Scale)) / (double)H;
+                double want = edge <= 2 ? sx : edge == 3 || edge == 6 ? sy : Math.Max(sx, sy);
+                set.Scale = Math.Max(MinScale, Math.Min(MaxScale, (int)Math.Round(want)));
+            }
+            var size = WindowSize();
             if (edge == 1 || edge == 4 || edge == 7) l = r - size.Width; else r = l + size.Width;
             if (edge >= 3 && edge <= 5) t = b - size.Height; else b = t + size.Height;
             Marshal.WriteInt32(m.LParam, 0, l); Marshal.WriteInt32(m.LParam, 4, t);
@@ -919,6 +991,7 @@ class VizForm : Form {
         lyricTex = new Texture(false, false);
         creditTex = new Texture(false, false);
         floorTex = new Texture(true, true);
+        badgeTex = new Texture(false, false);
         sceneTex = new Texture(true, false);
         for (int i = 0; i < 2; i++) { emit[i] = new Texture(true, true); GL.GenFramebuffers(1, out fbo[i]); }
         SetTexture(glyphTex, Glyphs());
@@ -1074,6 +1147,67 @@ class VizForm : Form {
         tileOut = true;
     }
 
+    // Once in a long while an old CRT degausses itself or picks up some static.
+    double Static { get { double t = last - glitchFrom; return degauss || t < 0 || t > .9 ? 0 : Math.Min(1, Math.Min(t / .05, (.9 - t) / .25)); } }
+    double Degauss { get { double t = last - glitchFrom; return degauss && t >= 0 && t < 2.2 ? t : -1; } }
+    void Glitch() {
+        if (!set.Crt) { glitchAt = -1; glitchFrom = -100; return; }
+        if (glitchAt < 0) glitchAt = last + (ForceGlitch > 0 ? 3 : 600 + dice.NextDouble() * 2100);   // 10 to 45 minutes
+        if (last < glitchAt) return;
+        glitchFrom = last;
+        degauss = ForceGlitch > 0 ? ForceGlitch == 2 : dice.Next(2) == 0;
+        glitchAt = last + (ForceGlitch > 0 ? 5 : 600 + dice.NextDouble() * 2100);
+    }
+
+    static readonly int[] Rainbow = { 0xF0383C, 0xFA8420, 0xFFD02A, 0x5CC848, 0x18A8F0, 0xB45CE0 };
+
+    // A bevelled nameplate for the lower left of the TV, in the rainbow stripes of an 80s home computer.
+    void DrawPlate() {
+        int room = Chin + Bezel * 5 / 8, h = Math.Max(10, room * 7 / 10), px = Math.Max(7, h * 6 / 10);
+        plate.X = Bezel + 2;
+        plate.Y = ClientSize.Height - Bezel / 5 - room / 2 - h / 2;
+        if (plateFor == h) return;
+        plateFor = h;
+        const string Name = "SPOTIFY VIZ";
+        using (var font = CreditFont(px))
+        using (var probe = new Bitmap(1, 1))
+        using (var pg = Graphics.FromImage(probe)) {
+            var fmt = new StringFormat(StringFormat.GenericTypographic);
+            fmt.FormatFlags |= StringFormatFlags.MeasureTrailingSpaces | StringFormatFlags.NoWrap;
+            float gap = px * .14f, wide = -gap;                            // letters set a little apart
+            foreach (char c in Name) wide += pg.MeasureString(c.ToString(), font, 999, fmt).Width + gap;
+            int w = (int)Math.Ceiling(wide) + h * 5 / 2;
+            var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+            using (var g = Graphics.FromImage(bmp))
+            using (var gloss = new System.Drawing.Drawing2D.LinearGradientBrush(new Rectangle(0, -1, w, h + 2), Color.FromArgb(62, 62, 68), Color.FromArgb(10, 10, 12), 90f))
+            using (var light = new Pen(Color.FromArgb(235, 236, 240)))
+            using (var shade = new Pen(Color.FromArgb(105, 107, 112))) {
+                g.FillRectangle(gloss, 0, 0, w, h);
+                float slant = h * .35f, stripe = h * 1.25f / Rainbow.Length, from = w - h * 1.95f;
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                for (int n = 0; n < Rainbow.Length; n++)
+                    using (var ink = new SolidBrush(Color.FromArgb(255, Color.FromArgb(Rainbow[n])))) {
+                        float a = from + n * stripe;
+                        g.FillPolygon(ink, new[] { new PointF(a + slant, 0), new PointF(a + slant + stripe, 0), new PointF(a + stripe, h), new PointF(a, h) });
+                    }
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.None;
+                for (int n = 0; n < Math.Max(1, h / 14); n++) {            // the bevel: bright on top and left, dark below and right
+                    g.DrawLine(light, n, n, w - 1 - n, n); g.DrawLine(light, n, n, n, h - 1 - n);
+                    g.DrawLine(shade, n, h - 1 - n, w - 1 - n, h - 1 - n); g.DrawLine(shade, w - 1 - n, n, w - 1 - n, h - 1 - n);
+                }
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                float x = h / 2f, y = (h - font.GetHeight(g)) / 2;
+                int spot = 0;
+                foreach (char c in Name) {
+                    using (var ink = new SolidBrush(Color.FromArgb(255, Color.FromArgb(Rainbow[spot++ * Rainbow.Length / Name.Length])))) g.DrawString(c.ToString(), font, ink, x, y, fmt);
+                    x += pg.MeasureString(c.ToString(), font, 999, fmt).Width + gap;
+                }
+            }
+            plate.Width = w; plate.Height = h;
+            SetTexture(badgeTex, bmp);
+        }
+    }
+
     static Font CreditFont(int px) {
         // MTV used Kabel. These are the closest that a Windows PC might have, best first.
         foreach (var name in new[] { "ITC Kabel", "Kabel", "Tw Cen MT", "Century Gothic", "Trebuchet MS" })
@@ -1221,6 +1355,7 @@ class VizForm : Form {
         canvasTex.Set(gridW, gridH, pixels);
         if (set.Title) { DrawTimer(); DrawCover(); DrawTitle(); }
         MoveTile();
+        Glitch();
         DrawCredits();
         DrawLyrics();
         if (buttonShow > 0) DrawButtons();
@@ -1257,6 +1392,9 @@ class VizForm : Form {
         finish.Use();
         finish.Set("uOuter", fullW, fullH); finish.Set("uBezel", (double)Bezel);
         finish.Set("uBack", Back);
+        finish.Set("uDegauss", Degauss); finish.Set("uStatic", Static); finish.Set("uSeed", (double)dice.Next(1000));
+        if (Panel > 0) DrawPlate();
+        finish.Tex("uBadge", 3, badgeTex.Id); finish.Set("uPlate", plate.X, plate.Y, plate.Width, plate.Height); finish.Set("uChin", (double)Chin);
         finish.Set("uPanel", (double)Panel); finish.Set("uDial", dial);
         bool framed = !fullScreen;
         finish.Set("uRound", !framed ? 0.0 : set.Crt ? Bezel * 1.1 : Math.Min(12.0, 3 + block * 1.5));
@@ -1276,6 +1414,7 @@ class VizForm : Form {
     void Frame() {
         if (IsDisposed || WindowState == FormWindowState.Minimized) return;
         Step();
+        if (pauseAt >= 0 && last >= pauseAt) { pauseAt = -1; pausedAt = last; PlayPause(); }
         TrackMouse();
         Render(0);
         GL.SwapBuffers(dc);
@@ -1312,10 +1451,10 @@ class VizForm : Form {
             bmp.Save(png, ImageFormat.Png);
         }
         System.IO.File.WriteAllText(png + ".txt", string.Format(
-            "{0} tallest={1:0.00} bars={2} grid={3}x{4} block={5} frame={6:0.0}ms glerror={7} title={8} art={9} heard={11:0.0}s timer=[{12}] cover={13} lyrics={14} rows={15} top={26} panel={24} dial={25:0.00} fade={23:0.00} words={16} drawn={17} credits={18} label=[{22}] show={19:0.00} tile={20},{21:0.000} {10}\r\n",
+            "{0} tallest={1:0.00} bars={2} grid={3}x{4} block={5} frame={6:0.0}ms glerror={7} title={8} art={9} heard={11:0.0}s timer=[{12}] cover={13} lyrics={14} rows={15} top={26} static={27:0.00} degauss={28:0.00} panel={24} dial={25:0.00} fade={23:0.00} words={16} drawn={17} credits={18} label=[{22}] show={19:0.00} tile={20},{21:0.000} {10}\r\n",
             cap.Status, max, bars.Length, gridW, gridH, block, ms, GL.glGetError(), Now.Text.Length,
             Now.ArtColors == null ? "none" : string.Join(",", Array.ConvertAll(Now.ArtColors, c => c.ToString("X6"))), track.Error, heard, timer, artW > 0 ? coverPx : 0,
-            finder.State, wordRows, words, (drawnWords ?? "").GetHashCode(), credits, creditShow, tileX, tileOut ? tileY - last % 3600 * GridSpeed : -1, labels.Found, wordsShow * lineShow, Panel, dial, wordsTop));
+            finder.State, wordRows, words, (drawnWords ?? "").GetHashCode(), credits, creditShow, tileX, tileOut ? tileY - last % 3600 * GridSpeed : -1, labels.Found, wordsShow * lineShow, Panel, dial, wordsTop, Static, Degauss));
     }
 
     protected override void OnHandleDestroyed(EventArgs e) {
@@ -1328,11 +1467,12 @@ static class Start {
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
 
     // Options: --pid N (listen to another process), --settings file, --open file or folder, --volume 0-100,
+    // --glitch static or degauss (for testing: a CRT glitch every few seconds),
     // --hover 0-3 (for testing: pretend the mouse is on a window button, or 3 = the album art), --selftest out.png, --frames N (selftest length), --size 1920x1080 (selftest only, as full screen)
     [STAThread]
     static void Main(string[] args) {
         SetProcessDPIAware();
-        int pid = 0; string test = null; int hover = -1; int frames = 250; string open = null; double volume = 1; var size = Size.Empty;
+        int pid = 0; string test = null; int hover = -1; int frames = 250; string open = null; int glitch = 0; double volume = 1; var size = Size.Empty;
         var set = new Settings { Path = System.IO.Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "SpotifyViz", "settings.txt") };
         for (int i = 0; i + 1 < args.Length; i += 2) {
@@ -1341,13 +1481,14 @@ static class Start {
             if (args[i] == "--open") open = args[i + 1];
             if (args[i] == "--volume") volume = int.Parse(args[i + 1]) / 100.0;
             if (args[i] == "--hover") hover = int.Parse(args[i + 1]);
+            if (args[i] == "--glitch") glitch = args[i + 1] == "degauss" ? 2 : 1;
             if (args[i] == "--settings") set.Path = args[i + 1];
             if (args[i] == "--selftest") test = args[i + 1];
             if (args[i] == "--size") { var d = args[i + 1].Split('x'); size = new Size(int.Parse(d[0]), int.Parse(d[1])); }
         }
         set.Load();
         try {
-            var form = new VizForm(new SpotifyCapture(pid), set, volume) { ForceHover = hover };
+            var form = new VizForm(new SpotifyCapture(pid), set, volume) { ForceHover = hover, ForceGlitch = glitch };
             if (open != null) form.Open(new[] { open }, false);
             if (test != null) form.SelfTest(test, size, frames);
             else form.RunLoop();

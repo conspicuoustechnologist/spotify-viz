@@ -289,11 +289,14 @@ void main(){
 
     // Adds glow, the CRT tube effect, and the window's edge.
     public const string Finish = @"#version 330
-uniform sampler2D uScene, uEmit, uButtons;
+uniform sampler2D uScene, uEmit, uButtons, uBadge;
+uniform vec4 uPlate;                 // the nameplate on the TV: position and size in pixels
+uniform float uChin;                 // extra height below the TV's screen
 uniform vec4 uBtn;                   // window buttons: position and size in pixels
 uniform float uBtnPx, uBtnShow;
 uniform vec2 uRes, uOuter;           // picture size, and whole window including the bezel
 uniform float uGlow, uTime, uLine, uBezel, uRound, uEdge, uBack;
+uniform float uDegauss, uStatic, uSeed;   // seconds into a degauss (negative = none), strength of the static, and a number that changes every frame
 uniform float uPanel, uDial;         // width of the TV set's control panel on the right (0 = plain monitor), and how far the channel dial is turned
 uniform int uCrt, uSee;
 out vec4 color;
@@ -330,7 +333,7 @@ vec3 dial(vec3 under, vec2 p, float r, float turn){
     return mix(under, c, clamp(r-d+.5,0.,1.));
 }
 void main(){
-    vec2 f = gl_FragCoord.xy-uBezel, uv = f/uRes, mid = gl_FragCoord.xy-uOuter*.5;
+    vec2 f = gl_FragCoord.xy-vec2(uBezel,uBezel+uChin), uv = f/uRes, mid = gl_FragCoord.xy-uOuter*.5;
     float glass = -1.;               // distance outside the CRT's glass
     if (uCrt==1) {
         vec2 c = uv*2.-1.;
@@ -338,16 +341,40 @@ void main(){
         uv = c*.5+.5;
         glass = box((uv-.5)*uRes, uRes, uBezel*.9);
     }
-    vec4 s = uCrt==1 ? texture(uScene,uv) : texelFetch(uScene, ivec2(f), 0);
+    vec2 at = uv, split = vec2(0);       // where to look in the picture, and how far red and blue drift apart
+    float shake = uDegauss>=0. ? exp(-uDegauss*1.9)*smoothstep(0.,.05,uDegauss) : 0.;
+    if (shake>0.) {
+        at += shake*vec2(.030*sin(uv.y*17.+uDegauss*46.)+.012*sin(uv.y*41.-uDegauss*71.), .022*sin(uv.x*13.+uDegauss*52.));
+        split = shake*.022*vec2(sin(uDegauss*38.+uv.y*6.), cos(uDegauss*31.+uv.x*5.));
+    }
+    float band = 0.;
+    if (uStatic>0.) {                    // rows of the picture tear sideways
+        float row = floor(uv.y*uRes.y/uLine/3.);
+        band = smoothstep(.55,1.,hash(vec2(floor(row/7.),uSeed)));
+        at.x += uStatic*(.012*(hash(vec2(row,uSeed))-.5)+.05*band*(hash(vec2(floor(row/7.),uSeed+3.))-.5));
+    }
+    vec4 s = uCrt==1 ? texture(uScene,at) : texelFetch(uScene, ivec2(f), 0);
+    if (shake>0.) { s.r = texture(uScene,at+split).r; s.b = texture(uScene,at-split).b; }
     vec3 col = s.rgb; float a = s.a;
     if (uGlow>0.) {
-        vec3 g = (soft(uv,2.)*.22+soft(uv,3.)*.24+soft(uv,4.)*.24+soft(uv,5.)*.2+soft(uv,6.)*.16)*uGlow;
+        vec3 g = (soft(at,2.)*.22+soft(at,3.)*.24+soft(at,4.)*.24+soft(at,5.)*.2+soft(at,6.)*.16)*uGlow;
         g += (hash(gl_FragCoord.xy)-.5)/255.;
         g = clamp(g,0.,1.)*mix(1., .3, max(s.r,max(s.g,s.b)));   // keep the bars' own colours
         col = 1.-(1.-col)*(1.-g);
         a = max(a, max(g.r,max(g.g,g.b)));
     }
     if (uSee==0) a = 1.;
+    if (shake>0.) {                      // magnetised blotches of colour that swirl and die away
+        float swirl = length(uv-vec2(.5+.25*sin(uDegauss*7.),.5+.2*cos(uDegauss*9.)))*2.2+.25*sin(uv.x*7.+uDegauss*11.)-uDegauss*2.;
+        vec3 tint = .5+.5*cos(6.2832*(swirl+vec3(0,.33,.67)));
+        float k = min(1., shake*1.3);
+        col = mix(col, col*tint*1.6, k)+tint*.20*k; a = max(a, .5*k);
+    }
+    if (uStatic>0.) {
+        vec2 grain = floor(vec2(uv.x*uRes.x/uLine*.7, uv.y*uRes.y/uLine));
+        float n = hash(grain+vec2(uSeed*13.7,uSeed*7.3)), k = uStatic*(.38+.5*band);
+        col = mix(col, vec3(n*n*.9), k); a = mix(a, 1., k);
+    }
     if (uCrt==1) {
         float y = (1.-uv.y)*uRes.y/uLine;
         float scan = .62+.38*sin(6.2832*(y-.25));
@@ -377,14 +404,22 @@ void main(){
         plastic *= 1.-.7*exp(-max(glass,0.)/1.2);
         if (uPanel>0.) {
             vec2 size = vec2(uPanel-uBezel*.35, uOuter.y-uBezel*1.7), at = tl-vec2(uOuter.x-uBezel*.85-size.x*.5, uOuter.y*.5);
-            float d = box(at, size, uBezel*.3), r = min(size.x*.31, size.y*.125);
+            float d = box(at, size, uBezel*.3), r = min(size.x*.31, size.y*.125), high = r*1.54-size.y*.5;
             vec3 plate = vec3(.075,.075,.085)*(1.15-.3*at.y/size.y);
-            plate = dial(plate, at-vec2(0,-size.y*.31), r, uDial);
-            plate = dial(plate, at-vec2(0,-size.y*.31+r*3.05), r, -.7);
-            float gap = max(3., size.y*.03), top = -size.y*.31+r*4.9, bottom = size.y*.5-size.x*.14;   // speaker slots
+            plate = dial(plate, at-vec2(0,high), r, uDial);
+            plate = dial(plate, at-vec2(0,high+r*3.05), r, -.7);
+            float gap = max(3., size.y*.03), top = high+r*4.9, bottom = size.y*.5-max(size.x*.26,11.);   // speaker slots
             if (at.y>top && at.y<bottom && abs(at.x)<size.x*.36) plate = mix(vec3(.015), vec3(.16,.16,.175), smoothstep(.45,.6,fract((at.y-top)/gap)));
+            float bulb = clamp(size.x*.045, 1.8, 6.);                    // power light
+            vec2 led = at-vec2(0, size.y*.5-max(size.x*.13,5.5));
+            plate = mix(plate, vec3(.02), clamp(bulb*1.5-length(led)+.5,0.,1.));
+            plate = mix(plate, vec3(1.,.10,.06)+.75*exp(-dot(led+bulb*.3,led+bulb*.3)/(bulb*bulb*.18)), clamp(bulb-length(led)+.5,0.,1.));
+            plate += vec3(.55,.03,.02)*exp(-max(length(led)-bulb,0.)/(bulb*1.4))*step(bulb,length(led));
             plate += .10*step(-max(1.,uBezel*.07),d)*sign(-at.x*size.y-at.y*size.x);                   // edge catching the light
             plastic = mix(plastic*(1.-.5*exp(-max(d,0.)/2.)), max(plate,0.), clamp(.5-d,0.,1.));
+            vec2 n = floor(tl-uPlate.xy);
+            plastic *= 1.-.45*exp(-max(box(tl-uPlate.xy-uPlate.zw*.5-vec2(1,1.5), uPlate.zw, 2.),0.)/1.5);   // its shadow
+            if (all(greaterThanEqual(n,vec2(0))) && all(lessThan(n,uPlate.zw))) { vec4 t = texelFetch(uBadge, ivec2(n), 0); plastic = mix(plastic, t.rgb, t.a); }
         }
         float k = clamp(glass+.5, 0., 1.);
         col = mix(col, plastic, k); a = mix(a, 1., k);

@@ -10,7 +10,7 @@ A Winamp-style spectrum analyzer for Windows. It listens only to Spotify, or pla
 
 - Classic Winamp bars or stacked LEDs, with more bars as the window grows
 - Themes: Winamp classic, Neon, Conspicuous Technologist, and colors taken from the album art
-- CRT mode, a synthwave grid that the album art sometimes rides in on, code rain, and an adjustable see-through mode
+- CRT mode that once in a long while degausses itself or gets some static, a synthwave grid that the album art sometimes rides in on, code rain, and an adjustable see-through mode
 - Shows the artist, title and album, with the album cover and an LED timer. Hover over the cover to see it bigger. Click the timer to switch between time played and time left.
 - Karaoke mode, which shows the lyrics under the song title, in time with the song when timed lyrics are available
 - MTV mode, which shows the artist, song, album and label in the corner when a song starts, like a music video. The window turns into an old TV set with knobs.
@@ -44,12 +44,13 @@ While it's on, each song's artist and title are sent to that site to find them. 
 
 ## MTV mode
 
-Press `M` to turn it on or off. The window becomes an old TV set, and CRT mode comes on with it. Full screen doesn't show the TV. A few seconds of credits show in the lower left at the start of each song.
+Press `M` to turn it on or off. The window becomes an old TV set, and CRT mode comes on with it. Full screen doesn't show the TV. Drag its edges to make it any shape you like, and double-click the TV's body to go back to the standard size. A few seconds of credits show in the lower left at the start of each song.
 
 The record label comes from your file's tags if it's there. Otherwise the artist and album are sent to [MusicBrainz](https://musicbrainz.org), a free music database, to look it up. Some albums came out on more than one label, so it may not always pick the one you expect, and the site is sometimes too busy to answer. The answers are kept in `%APPDATA%\SpotifyViz\labels`.
 
 ## Controls
 
+- Click the bars to pause or resume the song, in Spotify too.
 - Drag the middle to move it. Drag an edge or use the mouse wheel to resize it.
 - Right-click for the full menu, including the theme picker and the see-through slider.
 - `O` open files
@@ -63,9 +64,10 @@ The record label comes from your file's tags if it's there. Otherwise the artist
 - `G` synthwave grid (bigger sizes only)
 - `C` CRT mode
 - `M` MTV mode
+- `D` sets off a CRT degauss or static right away, instead of waiting for a random one
 - `S` see-through
 - `+` and `-` bigger and smaller
-- `F11` or double-click for full screen, `Esc` to leave it
+- `F11` or double-click the picture for full screen, `Esc` to leave it
 
 Settings are saved in `%APPDATA%\SpotifyViz\settings.txt`.
 

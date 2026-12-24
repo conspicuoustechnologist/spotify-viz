@@ -159,7 +159,9 @@ class Program {
 static class Shaders {
     // Draws bars, rain, floor and title. Output 0 is the picture, output 1 is only the parts that glow.
     public const string Scene = @"#version 330
-uniform sampler2D uCanvas, uText, uGlyph, uPrev;
+uniform sampler2D uCanvas, uText, uGlyph, uPrev, uLed, uCover;
+uniform vec4 uArt;                   // album art: slot width, gap around the frame, frame size, outline thickness, in pixels
+uniform float uLedW;                 // width of the LED timer in text pixels, 0 when there is none
 uniform vec2 uRes, uTextSize;
 uniform vec4 uBars;                  // canvas position and size in pixels
 uniform float uBlock, uHorizon, uVizH, uTextPx, uScroll, uTime, uRainT, uDecay, uRainPx, uSolid, uBack;   // uSolid, uBack: how opaque the bars and background are
@@ -179,6 +181,11 @@ float letter(vec2 t){
     if (t.y<0. || t.y>=uTextSize.y || t.x<0. || t.x>=uTextSize.x) return 0.;
     return texelFetch(uText, ivec2(t), 0).a;
 }
+float led(vec2 t){                   // 1 = lit, about .25 = unlit segment
+    if (t.y<0. || t.y>=13. || t.x<0. || t.x>=uLedW) return 0.;
+    return texelFetch(uLed, ivec2(t), 0).a;
+}
+float lamp(vec2 t){ return step(.9, led(t)); }
 void main(){
     vec2 p = vec2(gl_FragCoord.x, uRes.y-gl_FragCoord.y);
     vec3 col = uBg*uBack, e = vec3(0);   // colours are multiplied by their opacity throughout
@@ -228,11 +235,24 @@ void main(){
         }
     } else {
         vec2 t = floor(vec2(p.x, p.y-uVizH)/uTextPx) - vec2(0,1);
-        float over = uTextSize.x*uTextPx - uRes.x, k = 0., s = 0.;
+        float ledX = uRes.x - uLedW*uTextPx, room = ledX - uArt.x, over = uTextSize.x*uTextPx - room, k = 0., s = 0.;
+        if (p.x>=room && p.x<ledX) {
+            vec2 q = floor(vec2(p.x-room, p.y-uVizH)) - vec2(uArt.y,0), i = q-uArt.w;
+            if (all(greaterThanEqual(q,vec2(0))) && all(lessThan(q,uArt.zz))) {
+                if (all(greaterThanEqual(i,vec2(0))) && all(lessThan(i,uArt.zz-2.*uArt.w))) { col = texelFetch(uCover, ivec2(i), 0).rgb; a = 1.; }
+                else k = 1.;
+            }
+        } else if (p.x>=ledX) {
+            t.x = floor((p.x-ledX)/uTextPx);
+            k = lamp(t);
+            s = max(max(lamp(t+vec2(1,0)),lamp(t-vec2(1,0))), max(lamp(t+vec2(0,1)),lamp(t-vec2(0,1))));
+            col = mix(col, uAccent*uBack, led(t)*(1.-k)*.6);
+        } else {
         t.x += over>0. ? uScroll : floor(over/uTextPx*.5);
         if (over>0.) t.x = mod(t.x, uTextSize.x);
         k = letter(t);
         s = max(max(letter(t+vec2(1,0)),letter(t-vec2(1,0))), max(letter(t+vec2(0,1)),letter(t-vec2(0,1))));
+        }
         s *= .75*(1.-uBack);             // dark outline, only needed over the desktop
         col *= 1.-s; a = mix(a, 1., s);
         col = mix(col, uAccent, k); a = max(a,k); e = uAccent*k*.7;

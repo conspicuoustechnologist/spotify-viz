@@ -1,0 +1,373 @@
+// The playlist window: song list, play buttons and position slider, drawn in the visualizer's theme.
+// It paints itself with per-pixel transparency so the background can fade while the text stays readable.
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+class PlaylistForm : Form {
+    enum Zone { None, Previous, Play, Next, Open, Close, Seek, Scroll, List }
+    static readonly string[] Tips = { "", "Previous", "Play / pause", "Next", "Open files", "Hide playlist", "", "", "" };
+    const int Snap = 18, Grip = 6;
+
+    readonly Player player;
+    readonly Settings set;
+    readonly VizForm viz;
+    readonly Action<int> play;
+    readonly Func<Keys, bool> command;
+    readonly ToolTip tip = new ToolTip();
+    readonly int row, pad, button;
+
+    Theme theme;
+    double back = 1;                   // background opacity
+    bool dirty = true, above;          // above = attached to the visualizer's top edge
+    int top, selected = -1, current = -1, version = -1;
+    Zone hover, held;
+    bool moving;
+    Point grab;
+    int grabTop, grabY, polled = Environment.TickCount;
+    double position, length, wanted;   // wanted = where the slider is being dragged to, 0..1
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)] struct Blend { public byte Op, Flags, Alpha, Format; }
+    [DllImport("user32.dll")] static extern bool UpdateLayeredWindow(IntPtr h, IntPtr dst, IntPtr at, ref Size size, IntPtr src, ref Point from, int key, ref Blend blend, int flags);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+    [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+    [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr o);
+    [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr o);
+
+    public PlaylistForm(VizForm viz, Player player, Settings set, Action<string[]> add, Action<int> play, Func<Keys, bool> command) {
+        this.viz = viz; this.player = player; this.set = set; this.play = play; this.command = command;
+        Text = "Playlist";
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.Manual;
+        Font = new Font("Tahoma", 9);
+        row = Font.Height + 4; pad = row / 3; button = row * 5 / 4;
+        MinimumSize = new Size(120, ListTop + row * 2 + pad);
+        AllowDrop = true;
+        DragEnter += delegate(object s, DragEventArgs e) { if (e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect = DragDropEffects.Copy; };
+        DragDrop += delegate(object s, DragEventArgs e) { add((string[])e.Data.GetData(DataFormats.FileDrop)); };
+        FormClosing += delegate(object s, FormClosingEventArgs e) { if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); } };
+        player.Changed += Sync;
+    }
+
+    protected override CreateParams CreateParams {
+        get { var p = base.CreateParams; p.ExStyle |= 0x80080; return p; }   // layered, and left out of Alt+Tab
+    }
+    protected override void OnPaintBackground(PaintEventArgs e) { }
+    protected override void OnPaint(PaintEventArgs e) { }
+
+    // ---- Where the window goes ----
+
+    public bool Attached { get { return set.Attach != 0; } }
+
+    public void Open() {
+        if (!Attached) {
+            var spot = new Rectangle(set.ListX, set.ListY, set.ListW, set.ListH);
+            bool seen = false;
+            foreach (var s in Screen.AllScreens) { var r = Rectangle.Intersect(s.WorkingArea, spot); seen |= r.Width >= 60 && r.Height >= 30; }
+            if (seen) Bounds = spot; else set.Attach = 1;
+        }
+        Follow();
+        Show(viz);
+    }
+
+    // Keeps an attached playlist against the visualizer. It has its own size.
+    public void Follow() {
+        if (!Attached || viz.WindowState == FormWindowState.Minimized) return;
+        var v = viz.Bounds;
+        int h = Math.Max(set.ListH, MinimumSize.Height), w = Math.Max(set.ListW, MinimumSize.Width);
+        if (viz.FullScreen) {
+            w = Math.Min(w, v.Width);
+            h = Math.Min(h, v.Height / 2);
+            above = false;
+            Bounds = new Rectangle(v.Left + (v.Width - w) / 2, Screen.FromControl(viz).Bounds.Bottom - h, w, h);
+            return;
+        }
+        var area = Screen.FromControl(viz).WorkingArea;
+        bool roomBelow = v.Bottom + h <= area.Bottom, roomAbove = v.Top - h >= area.Top;
+        above = set.Attach == 2 ? roomAbove || !roomBelow : roomAbove && !roomBelow;
+        // Always leave some of it touching, however small the visualizer gets.
+        int off = Math.Max(40 - w, Math.Min(v.Width - 40, set.ListOff));
+        Bounds = new Rectangle(v.Left + off, above ? v.Top - h : v.Bottom, w, h);
+    }
+
+    void MoveTo(Point at) {
+        var v = viz.Bounds;
+        bool beside = at.X < v.Right && at.X + Width > v.Left;
+        if (beside && Math.Abs(at.Y - v.Bottom) < Snap) set.Attach = 1;
+        else if (beside && Math.Abs(at.Y + Height - v.Top) < Snap) set.Attach = 2;
+        else set.Attach = 0;
+        int off = at.X - v.Left;
+        if (Attached) { set.ListOff = Math.Abs(off) < Snap ? 0 : Math.Abs(off + Width - v.Width) < Snap ? v.Width - Width : off; Follow(); }   // line up with either side
+        else Location = at;
+        dirty = true;
+    }
+
+    void Remember() {
+        if (viz.FullScreen && Attached) return;
+        set.ListH = Height;
+        set.ListW = Width;
+        if (Attached) set.ListOff = Left - viz.Left; else { set.ListX = Left; set.ListY = Top; }
+        set.Save();
+    }
+
+    protected override void WndProc(ref Message m) {
+        base.WndProc(ref m);
+        if (m.Msg == 0x232) { Remember(); Follow(); }       // finished resizing
+        if (m.Msg != 0x84 || viz.FullScreen && Attached) return;
+        int xy = unchecked((int)m.LParam.ToInt64());
+        var p = PointToClient(new Point((short)xy, (short)(xy >> 16)));
+        // Every edge resizes, except the one touching the visualizer.
+        int col = p.X < Grip ? 0 : p.X >= Width - Grip ? 2 : 1;
+        int line = p.Y < Grip && (!Attached || above) ? 0 : p.Y >= Height - Grip && (!Attached || !above) ? 2 : 1;
+        if (line != 1 || col != 1) m.Result = (IntPtr)new[] { 13, 12, 14, 10, 1, 11, 16, 15, 17 }[line * 3 + col];
+    }
+
+    protected override void OnSizeChanged(EventArgs e) { base.OnSizeChanged(e); ScrollTo(top); if (Visible && theme != null) Draw(); }
+    protected override void OnVisibleChanged(EventArgs e) { base.OnVisibleChanged(e); dirty = true; }
+
+    // ---- Layout ----
+
+    Rectangle SeekBox { get { return new Rectangle(pad * 2, pad, Width - pad * 4, row); } }
+    int ButtonTop { get { return pad + row; } }
+    int ListTop { get { return ButtonTop + button + pad; } }
+    Rectangle ButtonBox(Zone z) {
+        int x = z == Zone.Close ? Width - pad - button : pad + (z - Zone.Previous) * button;
+        return new Rectangle(x, ButtonTop, button, button);
+    }
+    int BarWidth { get { return row / 2; } }
+    Rectangle ListBox { get { return new Rectangle(pad, ListTop, Width - pad * 3 - BarWidth, Height - ListTop - pad); } }
+    Rectangle ScrollBox { get { return new Rectangle(Width - pad - BarWidth, ListTop, BarWidth, Height - ListTop - pad); } }
+    int Rows { get { return Math.Max(1, ListBox.Height / row); } }
+    int MaxTop { get { return Math.Max(0, player.Files.Count - Rows); } }
+    Rectangle Thumb {
+        get {
+            var b = ScrollBox;
+            int h = Math.Min(b.Height, Math.Max(row, (int)((long)b.Height * Rows / Math.Max(1, player.Files.Count))));
+            return new Rectangle(b.X, b.Y + (MaxTop == 0 ? 0 : (int)((long)(b.Height - h) * top / MaxTop)), b.Width, h);
+        }
+    }
+
+    Zone At(Point p) {
+        for (var z = Zone.Previous; z <= Zone.Close; z++) if (ButtonBox(z).Contains(p)) return z;
+        return SeekBox.Contains(p) ? Zone.Seek : ScrollBox.Contains(p) && MaxTop > 0 ? Zone.Scroll : ListBox.Contains(p) ? Zone.List : Zone.None;
+    }
+
+    void ScrollTo(int t) { top = Math.Max(0, Math.Min(MaxTop, t)); dirty = true; }
+    void Select(int i) {
+        if (player.Files.Count == 0) return;
+        selected = Math.Max(0, Math.Min(player.Files.Count - 1, i));
+        ScrollTo(selected < top ? selected : selected >= top + Rows ? selected - Rows + 1 : top);
+    }
+
+    // ---- Mouse and keys ----
+
+    double SeekAt(int x) { var b = SeekBox; return Math.Max(0, Math.Min(1, (x - b.X) / (double)b.Width)); }
+
+    protected override void OnMouseDown(MouseEventArgs e) {
+        base.OnMouseDown(e);
+        if (e.Button != MouseButtons.Left) return;
+        held = At(e.Location);
+        if (held == Zone.Seek) { if (length > 0) wanted = SeekAt(e.X); else held = Zone.None; }
+        else if (held == Zone.Scroll) {
+            if (!Thumb.Contains(e.Location)) ScrollTo((int)((long)MaxTop * (e.Y - ScrollBox.Y - Thumb.Height / 2) / Math.Max(1, ScrollBox.Height - Thumb.Height)));
+            grabTop = top; grabY = e.Y;
+        } else if (held == Zone.List) {
+            int i = top + (e.Y - ListTop) / row;
+            if (i < player.Files.Count) { Select(i); if (e.Clicks == 2) play(i); }
+        } else if (held == Zone.None && !(viz.FullScreen && Attached)) { moving = true; grab = e.Location; }
+        dirty = true;
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e) {
+        base.OnMouseMove(e);
+        if (moving) { var p = PointToScreen(e.Location); MoveTo(new Point(p.X - grab.X, p.Y - grab.Y)); return; }
+        if (held == Zone.Seek) { wanted = SeekAt(e.X); dirty = true; return; }
+        if (held == Zone.Scroll) { ScrollTo(grabTop + (int)((long)MaxTop * (e.Y - grabY) / Math.Max(1, ScrollBox.Height - Thumb.Height))); return; }
+        SetHover(At(e.Location));
+    }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); SetHover(Zone.None); }
+    void SetHover(Zone z) {
+        if (z == hover) return;
+        hover = z;
+        dirty = true;
+        tip.SetToolTip(this, Tips[(int)z]);
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e) {
+        base.OnMouseUp(e);
+        if (e.Button != MouseButtons.Left) return;
+        var was = held;
+        held = Zone.None;
+        dirty = true;
+        if (moving) { moving = false; Remember(); return; }
+        if (was == Zone.Seek) { player.Seek(wanted * length); position = wanted * length; polled = Environment.TickCount + 200; return; }
+        if (was != At(e.Location)) return;
+        switch (was) {
+            case Zone.Previous: command(Keys.Left); break;
+            case Zone.Play: command(Keys.Space); break;
+            case Zone.Next: command(Keys.Right); break;
+            case Zone.Open: command(Keys.O); break;
+            case Zone.Close: Hide(); break;
+        }
+    }
+
+    protected override void OnMouseWheel(MouseEventArgs e) { ScrollTo(top - Math.Sign(e.Delta) * 3); }
+
+    // Anything the list doesn't use goes to the visualizer, so its shortcuts work from here too.
+    protected override bool ProcessCmdKey(ref Message msg, Keys key) {
+        switch (key) {
+            case Keys.Up: Select(selected - 1); return true;
+            case Keys.Down: Select(selected + 1); return true;
+            case Keys.PageUp: Select(selected - Rows); return true;
+            case Keys.PageDown: Select(selected + Rows); return true;
+            case Keys.Home: Select(0); return true;
+            case Keys.End: Select(player.Files.Count - 1); return true;
+            case Keys.Enter: if (selected >= 0) play(selected); return true;
+            case Keys.Delete: player.Remove(selected); return true;
+        }
+        return command(key) || base.ProcessCmdKey(ref msg, key);
+    }
+
+    void Sync() {
+        if (version != player.Version) { version = player.Version; selected = Math.Min(selected, player.Files.Count - 1); ScrollTo(top); }
+        if (current != player.Index) { current = player.Index; Select(current); }
+        dirty = true;
+    }
+
+    // ---- Drawing ----
+
+    // Called every frame by the visualizer; only redraws when something changed.
+    public void Tick(Theme t, double opacity) {
+        if (!Visible) return;
+        if (t != theme || opacity != back) { theme = t; back = opacity; dirty = true; }
+        if (Environment.TickCount - polled >= 100) {
+            polled = Environment.TickCount;
+            double p = player.Position, n = player.Length;
+            if ((int)p != (int)position || n != length || Fill(p, n) != Fill(position, length)) dirty = true;
+            position = p; length = n;
+            string text = "Playlist: song " + (player.Index + 1) + " of " + player.Files.Count + ", " + (player.Playing ? "playing " : "stopped ") + Clock(position) + " of " + Clock(length);
+            if (Text != text) Text = text;
+        }
+        if (dirty) Draw();
+    }
+
+    int Fill(double p, double n) { return n > 0 ? (int)(SeekBox.Width * Math.Min(1, p / n)) : 0; }
+    static string Clock(double s) {
+        var t = TimeSpan.FromSeconds(s);
+        return t.TotalHours >= 1 ? t.ToString(@"h\:mm\:ss") : t.ToString(@"m\:ss");
+    }
+    static Color Rgb(int c, double alpha) { return Color.FromArgb((int)Math.Round(255 * alpha), c >> 16 & 255, c >> 8 & 255, c & 255); }
+
+    static GraphicsPath Round(RectangleF r, float d) {
+        var p = new GraphicsPath();
+        d = Math.Max(1, Math.Min(d, Math.Min(r.Width, r.Height)));
+        p.AddArc(r.X, r.Y, d, d, 180, 90); p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90); p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        p.CloseFigure();
+        return p;
+    }
+    static void FillRound(Graphics g, Color c, RectangleF r, float d) {
+        using (var path = Round(r, d)) using (var brush = new SolidBrush(c)) g.FillPath(brush, path);
+    }
+
+    void Write(Graphics g, string text, RectangleF r, int color, StringFormat f) {
+        if (back < 1)                                       // dark outline, so it reads over the desktop
+            using (var dark = new SolidBrush(Rgb(0, .6 * (1 - back))))
+                for (int i = 0; i < 4; i++) g.DrawString(text, Font, dark, new RectangleF(r.X + (i % 2 * 2 - 1), r.Y + (i / 2 * 2 - 1), r.Width, r.Height), f);
+        using (var brush = new SolidBrush(Rgb(color, 1))) g.DrawString(text, Font, brush, r, f);
+    }
+
+    void DrawIcon(Graphics g, Zone z) {
+        var b = ButtonBox(z);
+        if (hover == z) FillRound(g, Rgb(Theme.Mix(theme.Back, theme.Accent2, .5), Math.Max(back, .5)), b, pad);
+        float x = b.X + b.Width / 2f, y = b.Y + b.Height / 2f, s = button * .22f;
+        for (int pass = back < 1 ? 0 : 1; pass < 2; pass++) {
+            var c = pass == 0 ? Rgb(0, .7 * (1 - back)) : Rgb(hover == z ? theme.Peak : theme.Accent, 1);
+            float w = Math.Max(2, button * .09f) + (pass == 0 ? 2 : 0);
+            using (var pen = new Pen(c, w) { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round })
+            using (var brush = new SolidBrush(c))
+                switch (z) {
+                    case Zone.Previous: g.DrawLines(pen, new[] { new PointF(x + s / 2, y - s), new PointF(x - s / 2, y), new PointF(x + s / 2, y + s) }); break;
+                    case Zone.Next: g.DrawLines(pen, new[] { new PointF(x - s / 2, y - s), new PointF(x + s / 2, y), new PointF(x - s / 2, y + s) }); break;
+                    case Zone.Play:
+                        if (player.Playing) { g.DrawLine(pen, x - s * .6f, y - s, x - s * .6f, y + s); g.DrawLine(pen, x + s * .6f, y - s, x + s * .6f, y + s); }
+                        else { var t = new[] { new PointF(x - s * .7f, y - s), new PointF(x + s, y), new PointF(x - s * .7f, y + s) }; g.FillPolygon(brush, t); if (pass == 0) g.DrawPolygon(pen, t); }
+                        break;
+                    case Zone.Open: {                       // the eject symbol
+                        var t = new[] { new PointF(x - s, y + s * .2f), new PointF(x, y - s), new PointF(x + s, y + s * .2f) };
+                        g.FillPolygon(brush, t); if (pass == 0) g.DrawPolygon(pen, t);
+                        g.DrawLine(pen, x - s * .9f, y + s, x + s * .9f, y + s);
+                        break;
+                    }
+                    case Zone.Close: float q = s * .75f; g.DrawLine(pen, x - q, y - q, x + q, y + q); g.DrawLine(pen, x - q, y + q, x + q, y - q); break;
+                }
+        }
+    }
+
+    void Draw() {
+        dirty = false;
+        int w = Width, h = Height;
+        using (var bmp = new Bitmap(w, h, PixelFormat.Format32bppPArgb)) {
+            using (var g = Graphics.FromImage(bmp))
+            using (var left = new StringFormat { FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter, LineAlignment = StringAlignment.Center }) {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                // Windows ignores clicks on fully clear pixels, so the background never quite reaches zero.
+                using (var shape = Round(new RectangleF(.5f, .5f, w - 1, h - 1), pad * 2))
+                using (var fill = new SolidBrush(Rgb(theme.Back, Math.Max(back, 1 / 255.0))))
+                using (var edge = new Pen(Rgb(Theme.Mix(theme.Back, 0xFFFFFF, .25), back))) { g.FillPath(fill, shape); g.DrawPath(edge, shape); }
+
+                // Position slider, in the bar colours.
+                var box = SeekBox;
+                double at = held == Zone.Seek ? wanted : length > 0 ? Math.Min(1, position / length) : 0;
+                float thick = Math.Max(4, row / 4), y = box.Y + (box.Height - thick) / 2;
+                var track = new RectangleF(box.X, y, box.Width, thick);
+                FillRound(g, Rgb(Theme.Mix(theme.Back, theme.Accent2, .4), Math.Max(back, .45)), track, thick);
+                if (length > 0) {
+                    float x = (float)(box.X + box.Width * at);
+                    using (var path = Round(track, thick))
+                    using (var paint = new LinearGradientBrush(new RectangleF(track.X - 1, track.Y, track.Width + 2, track.Height), Color.Black, Color.White, 0f)) {
+                        var mix = new ColorBlend(9);
+                        for (int i = 0; i < 9; i++) { mix.Positions[i] = i / 8f; mix.Colors[i] = Rgb(theme.Bar(1 - i / 8.0), 1); }
+                        paint.InterpolationColors = mix;
+                        g.SetClip(new RectangleF(track.X, track.Y - 1, x - track.X, track.Height + 2));
+                        g.FillPath(paint, path);
+                        g.ResetClip();
+                    }
+                    float kw = Math.Max(6, row / 3), kh = row * .7f;
+                    FillRound(g, Rgb(theme.Peak, 1), new RectangleF(x - kw / 2, box.Y + (box.Height - kh) / 2, kw, kh), kw / 2);
+                }
+
+                for (var z = Zone.Previous; z <= Zone.Close; z++) DrawIcon(g, z);
+                string time = Clock(at * length) + " / " + Clock(length);
+                float room = ButtonBox(Zone.Close).X - ButtonBox(Zone.Open).Right - pad;
+                if (length > 0 && g.MeasureString(time, Font).Width <= room)
+                    using (var right = new StringFormat(left) { Alignment = StringAlignment.Far })
+                        Write(g, time, new RectangleF(ButtonBox(Zone.Open).Right, ButtonTop, room, button), theme.Accent, right);
+
+                var list = ListBox;
+                if (player.Files.Count == 0) Write(g, "Drop music here", new RectangleF(list.X, list.Y, list.Width, row), theme.Accent, left);
+                for (int n = 0; n < Rows && top + n < player.Files.Count; n++) {
+                    int i = top + n;
+                    var r = new RectangleF(list.X, list.Y + n * row, list.Width, row);
+                    if (i == selected) FillRound(g, Rgb(Theme.Mix(theme.Back, theme.Accent2, .45), Math.Max(back, .35)), r, pad);
+                    Write(g, (i + 1) + ". " + Path.GetFileNameWithoutExtension(player.Files[i]), r, i == player.Index ? Theme.Mix(theme.Peak, 0xFFFFFF, .5) : theme.Accent, left);
+                }
+                if (MaxTop > 0) {
+                    FillRound(g, Rgb(theme.Dots, back), ScrollBox, BarWidth);
+                    FillRound(g, Rgb(hover == Zone.Scroll || held == Zone.Scroll ? theme.Accent : theme.Accent2, Math.Max(back, .5)), Thumb, BarWidth);
+                }
+            }
+            IntPtr dc = CreateCompatibleDC(IntPtr.Zero), image = bmp.GetHbitmap(Color.FromArgb(0)), old = SelectObject(dc, image);
+            var size = new Size(w, h); var from = Point.Empty;
+            var blend = new Blend { Alpha = 255, Format = 1 };
+            UpdateLayeredWindow(Handle, IntPtr.Zero, IntPtr.Zero, ref size, dc, ref from, 0, ref blend, 2);
+            SelectObject(dc, old); DeleteObject(image); DeleteDC(dc);
+        }
+    }
+}

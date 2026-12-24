@@ -1,5 +1,5 @@
-// Winamp-style spectrum analyzer that listens only to Spotify (WASAPI process loopback).
-// Drawing is in Gl.cs, song info in Track.cs. Needs Windows 10 2004+. Build with build.cmd (uses the compiler that ships with Windows).
+// Winamp-style spectrum analyzer that listens only to Spotify, or to the music files it plays itself (WASAPI process loopback).
+// Drawing is in Gl.cs, song info in Track.cs, file playback in Player.cs, playlist window in Playlist.cs. Needs Windows 10 2004+. Build with build.cmd (uses the compiler that ships with Windows).
 using System;
 using System.Diagnostics;
 using System.Drawing;
@@ -63,6 +63,7 @@ class SpotifyCapture {
     int pos;
     readonly object gate = new object();
     readonly int forcedPid;
+    public volatile bool Own;         // listen to this app's own playback instead of Spotify
     public volatile string Status = "starting";
     public volatile bool Connected;
 
@@ -83,6 +84,7 @@ class SpotifyCapture {
 
     // Spotify runs several processes; the oldest is the root, and we capture its whole tree.
     Process FindTarget() {
+        if (Own) return Process.GetCurrentProcess();
         if (forcedPid != 0) return Process.GetProcessById(forcedPid);
         Process best = null;
         foreach (var p in Process.GetProcessesByName("Spotify"))
@@ -92,6 +94,7 @@ class SpotifyCapture {
 
     void Loop() {
         while (true) {
+            bool was = Own;
             try {
                 var p = FindTarget();
                 if (p == null) Status = "Spotify isn't running";
@@ -99,7 +102,7 @@ class SpotifyCapture {
             } catch (Exception e) { Status = e.Message; }
             Connected = false;
             lock (gate) Array.Clear(ring, 0, ring.Length);
-            Thread.Sleep(2000);
+            for (int i = 0; i < 20 && Own == was; i++) Thread.Sleep(100);
         }
     }
 
@@ -149,10 +152,11 @@ class SpotifyCapture {
                 Check(client.GetService(ref iid, out svc), "GetService");
                 cap = (IAudioCaptureClient)svc;
                 Check(client.Start(), "Start");
-                Status = "listening to " + target.ProcessName + " pid " + target.Id;
+                bool was = Own;
+                Status = was ? "playing your music" : "listening to " + target.ProcessName + " pid " + target.Id;
                 Connected = true;
                 var buf = new short[0];
-                while (!target.HasExited) {
+                while (!target.HasExited && Own == was) {
                     if (!ready.WaitOne(100)) {         // nothing playing: feed silence so bars drop
                         lock (gate) for (int i = 0; i < Rate / 10; i++) Push(0);
                         continue;
@@ -323,10 +327,11 @@ class Theme {
 }
 
 class Settings {
-    public bool Led, Crt, Grid, Rain, Title, See, OnTop = true;
+    public bool Led, Crt, Grid, Rain, Title, See, TimeLeft, List, OnTop = true;
     public int Clear = 50;            // how see-through see-through mode is, percent
     public int Theme, Scale = 6, X = int.MinValue, Y;
-    public string Path;
+    public int Attach = 1, ListW = 462, ListH = 300, ListX, ListY, ListOff;   // playlist: 0 = floating, 1 = below the visualizer, 2 = above; ListOff = how far right of its left edge
+    public string Path, Music = "";    // Music: last folder opened
 
     public void Load() {
         if (!System.IO.File.Exists(Path)) return;
@@ -361,6 +366,9 @@ class VizForm : Form {
     readonly SpotifyCapture cap;
     readonly TrackWatcher track = new TrackWatcher();
     readonly Settings set;
+    readonly Player player;
+    readonly PlaylistForm playlist;
+    TrackInfo Now { get { return cap.Own ? player.Info : track.Current; } }
     readonly Analyzer analyzer = new Analyzer();
     double[] levels = new double[0], bars = new double[0], peaks = new double[0], fall = new double[0]; // all 0..1
     int block, gridW, gridH;
@@ -369,16 +377,21 @@ class VizForm : Form {
     int vizH, strip, textPx, horizon, barsX, barsY;
     readonly Stopwatch clock = Stopwatch.StartNew();
     double last, rainTime, scroll, delta;
-    bool fullScreen;
+    bool fullScreen, listWasOpen;
+    public bool FullScreen { get { return fullScreen; } }
     Point windowedAt;
     Theme theme;
     TrackInfo themeTrack;
     int themeIndex = -1;
-    string drawnText;
+    string drawnText, timer = "", drawnTimer;
+    int ledW;                         // LED timer width in text pixels
+    bool timerPressed;
+    byte[] drawnArt;
+    int coverPx, artW;                // size of the cover inside its outline, and the room it takes up
 
     IntPtr dc, rc;
     Program scene, finish;
-    Texture canvasTex, textTex, glyphTex, sceneTex, buttonTex;
+    Texture canvasTex, textTex, glyphTex, sceneTex, buttonTex, ledTex, coverTex;
     const int Cell = 11;              // window buttons are 11x11 pixel art: minimize, full screen, close
     double buttonShow, mouseMovedAt = -10;
     Point mouseWas;
@@ -400,7 +413,7 @@ class VizForm : Form {
     [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr o);
     [DllImport("dwmapi.dll")] static extern int DwmEnableBlurBehindWindow(IntPtr h, ref Blur b);
 
-    public VizForm(SpotifyCapture c, Settings s) {
+    public VizForm(SpotifyCapture c, Settings s, double volume) {
         cap = c;
         set = s;
         Text = "Spotify Viz";
@@ -419,6 +432,14 @@ class VizForm : Form {
         }
         BuildMenu();
         StartGraphics();
+        player = new Player(this, volume);
+        playlist = new PlaylistForm(this, player, set, paths => Open(paths, true), i => { cap.Own = true; player.PlayAt(i); }, key => Do(key));
+        playlist.ContextMenuStrip = ContextMenuStrip;
+        LocationChanged += delegate { playlist.Follow(); };
+        SizeChanged += delegate { playlist.Follow(); };
+        AllowDrop = true;
+        DragEnter += delegate(object o, DragEventArgs e) { if (e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect = DragDropEffects.Copy; };
+        DragDrop += delegate(object o, DragEventArgs e) { Open((string[])e.Data.GetData(DataFormats.FileDrop), false); };
     }
 
     // Draw whenever Windows has nothing else for us; the timer covers menus and window dragging.
@@ -436,13 +457,47 @@ class VizForm : Form {
                 Frame();
             }
         };
+        Shown += delegate { if (set.List) { playlist.Open(); Activate(); } };
         Application.Run(this);
     }
+
+    // Dropping on the visualizer starts a new list. Dropping on the playlist adds to it.
+    public void Open(string[] paths, bool add) {
+        ThreadPool.QueueUserWorkItem(delegate {
+            var files = Player.Find(paths);
+            try {
+                BeginInvoke((Action)delegate {
+                    if (files.Count == 0) return;
+                    if (!add || player.Index < 0) cap.Own = true;
+                    player.Load(files, add);
+                });
+            } catch (InvalidOperationException) { }
+        });
+    }
+
+    void OpenFiles() {
+        using (var pick = new OpenFileDialog { Multiselect = true, Filter = Player.Filter, InitialDirectory = set.Music })
+            if (pick.ShowDialog(this) == DialogResult.OK) { set.Music = System.IO.Path.GetDirectoryName(pick.FileName); set.Save(); Open(pick.FileNames, false); }
+    }
+
+    void OpenFolder() {
+        using (var pick = new FolderBrowserDialog { Description = "Pick a folder of music", ShowNewFolderButton = false, SelectedPath = set.Music })
+            if (pick.ShowDialog(this) == DialogResult.OK) { set.Music = pick.SelectedPath; set.Save(); Open(new[] { pick.SelectedPath }, false); }
+    }
+
+    void TogglePlaylist() { if (playlist.Visible) playlist.Hide(); else playlist.Open(); }
 
     void BuildMenu() {
         var menu = new ContextMenuStrip();
         var status = new ToolStripMenuItem("") { Enabled = false };
         menu.Items.Add(status);
+        menu.Items.Add(new ToolStripSeparator());
+        Item(menu, "Open files...", "O", Keys.O);
+        menu.Items.Add("Open folder...", null, delegate { OpenFolder(); });
+        var showList = Item(menu, "Playlist", "P", Keys.P);
+        var controls = new[] { Item(menu, "Play / pause", "Space", Keys.Space), Item(menu, "Previous", "Left", Keys.Left), Item(menu, "Next", "Right", Keys.Right) };
+        var back = new ToolStripMenuItem("Back to Spotify", null, delegate { player.Pause(); cap.Own = false; });
+        menu.Items.Add(back);
         menu.Items.Add(new ToolStripSeparator());
         var themes = new ToolStripMenuItem("Theme");
         for (int i = 0; i < Theme.All.Length; i++) {
@@ -480,6 +535,9 @@ class VizForm : Form {
         menu.Opening += delegate {
             status.Text = cap.Status;
             slider.Value = set.Clear;
+            foreach (var item in controls) item.Enabled = player.Files.Count > 0;
+            showList.Checked = playlist.Visible;
+            back.Visible = cap.Own;
             amount.Text = "See-through amount: " + set.Clear + "%";
             led.Checked = set.Led; title.Checked = set.Title; rain.Checked = set.Rain; grid.Checked = set.Grid;
             crt.Checked = set.Crt; see.Checked = set.See; top.Checked = set.OnTop;
@@ -498,6 +556,15 @@ class VizForm : Form {
         switch (key) {
             case Keys.Add: case Keys.Oemplus: case Keys.Oemplus | Keys.Shift: Rescale(1); return true;
             case Keys.Subtract: case Keys.OemMinus: Rescale(-1); return true;
+            case Keys.O: OpenFiles(); return true;
+            case Keys.P: TogglePlaylist(); return true;
+            case Keys.Space:
+                if (player.Files.Count == 0) return true;
+                if (cap.Own) player.Toggle(); else { cap.Own = true; player.Resume(); }
+                return true;
+            case Keys.Left: case Keys.Right:
+                if (player.Files.Count > 0) { cap.Own = true; player.Skip(key == Keys.Left ? -1 : 1); }
+                return true;
             case Keys.F11: ToggleFullScreen(); return true;
             case Keys.Escape: if (fullScreen) ToggleFullScreen(); return true;
             case Keys.T: set.Theme = (set.Theme + 1) % Theme.All.Length; break;
@@ -525,6 +592,8 @@ class VizForm : Form {
         if (e.Button != MouseButtons.Left) return;
         pressed = ButtonAt(e.Location);
         if (pressed >= 0) return;
+        timerPressed = TimerBox.Contains(e.Location);
+        if (timerPressed) return;
         if (e.Clicks == 2) { ToggleFullScreen(); return; }
         if (fullScreen) return;
         ReleaseCapture();
@@ -539,7 +608,13 @@ class VizForm : Form {
             else Close();
         }
         pressed = -1;
+        if (timerPressed && TimerBox.Contains(e.Location)) { set.TimeLeft = !set.TimeLeft; set.Save(); }
+        timerPressed = false;
         base.OnMouseUp(e);
+    }
+
+    Rectangle TimerBox {
+        get { return set.Title ? new Rectangle(Bezel + Inner.Width - ledW * textPx, Bezel + vizH, ledW * textPx, strip) : Rectangle.Empty; }
     }
 
     int ButtonPx { get { return Inner.Width < W * 4 ? 1 : Inner.Width < 1400 ? 2 : 3; } }
@@ -588,7 +663,9 @@ class VizForm : Form {
     protected override void OnFormClosing(FormClosingEventArgs e) {
         var at = fullScreen ? windowedAt : WindowState == FormWindowState.Minimized ? RestoreBounds.Location : Location;
         set.X = at.X; set.Y = at.Y;
+        set.List = playlist.Visible || fullScreen && listWasOpen;   // full screen only hides it for now
         set.Save();
+        player.Close();
         base.OnFormClosing(e);
     }
 
@@ -619,9 +696,14 @@ class VizForm : Form {
     }
 
     void ToggleFullScreen() {
+        // An attached playlist steps aside for full screen. P still brings it up over the bottom.
+        if (!fullScreen) { listWasOpen = playlist.Visible && playlist.Attached; if (listWasOpen) playlist.Hide(); }
         fullScreen = !fullScreen;
         if (fullScreen) { windowedAt = Location; Bounds = FullBounds(); }
-        else Bounds = new Rectangle(windowedAt, WindowSize(set.Scale));
+        else {
+            Bounds = new Rectangle(windowedAt, WindowSize(set.Scale));
+            if (listWasOpen && !playlist.Visible) { playlist.Open(); Activate(); }
+        }
     }
 
     protected override CreateParams CreateParams {
@@ -636,7 +718,9 @@ class VizForm : Form {
             var p = PointToClient(new Point((short)xy, (short)(xy >> 16)));
             int col = p.X < Grip ? 0 : p.X >= ClientSize.Width - Grip ? 2 : 1;
             int row = p.Y < Grip ? 0 : p.Y >= ClientSize.Height - Grip ? 2 : 1;
-            if ((row != 1 || col != 1) && ButtonAt(p) < 0)
+            // The timer sits in the corner, so leave it clickable and keep just a thin edge for resizing.
+            bool onTimer = TimerBox.Contains(p) && p.X < ClientSize.Width - 3 && p.Y < ClientSize.Height - 3;
+            if ((row != 1 || col != 1) && ButtonAt(p) < 0 && !onTimer)
                 m.Result = (IntPtr)new[] { 13, 12, 14, 10, 1, 11, 16, 15, 17 }[row * 3 + col];
         } else if (m.Msg == 0x214) {  // WM_SIZING: snap to whole pixel sizes and keep the shape
             int edge = m.WParam.ToInt32();
@@ -692,7 +776,7 @@ class VizForm : Form {
         double now = clock.Elapsed.TotalSeconds;
         delta = Math.Min(0.1, now - last);
         last = now;
-        var info = track.Current;
+        var info = Now;
         if (themeIndex != set.Theme || themeTrack != info) {
             theme = set.Theme == Theme.All.Length - 1 ? Theme.FromArt(info.ArtColors) : Theme.All[set.Theme];
             themeIndex = set.Theme; themeTrack = info;
@@ -760,6 +844,8 @@ class VizForm : Form {
         textTex = new Texture(false, false);
         glyphTex = new Texture(false, false);
         buttonTex = new Texture(false, false);
+        ledTex = new Texture(false, false);
+        coverTex = new Texture(false, false);
         sceneTex = new Texture(true, false);
         for (int i = 0; i < 2; i++) { emit[i] = new Texture(true, true); GL.GenFramebuffers(1, out fbo[i]); }
         SetTexture(glyphTex, Glyphs());
@@ -791,11 +877,75 @@ class VizForm : Form {
         return sheet;
     }
 
+    // Outer size of the art's outline. Stays clear of the window's bevelled bottom edge.
+    int ArtFrame { get { return strip - Math.Max(3, textPx * 2); } }
+
+    // Shrinks the album art to the exact size it's shown at, cropped square.
+    void DrawCover() {
+        var art = Now.Art;
+        int size = ArtFrame - textPx * 2;
+        if (art == drawnArt && size == coverPx) return;
+        drawnArt = art; coverPx = size;
+        artW = 0;
+        if (art == null) return;
+        try {
+            using (var ms = new System.IO.MemoryStream(art))
+            using (var full = new Bitmap(ms))
+            using (var wrap = new ImageAttributes()) {
+                var bmp = new Bitmap(size, size, PixelFormat.Format32bppArgb);
+                using (var g = Graphics.FromImage(bmp)) {
+                    int side = Math.Min(full.Width, full.Height);
+                    g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                    wrap.SetWrapMode(System.Drawing.Drawing2D.WrapMode.TileFlipXY);   // no dark fringe at the edges
+                    g.DrawImage(full, new Rectangle(0, 0, size, size), (full.Width - side) / 2, (full.Height - side) / 2, side, side, GraphicsUnit.Pixel, wrap);
+                }
+                SetTexture(coverTex, bmp);
+            }
+            artW = strip + textPx;
+        } catch (ArgumentException) { }                                    // not a picture Windows can read
+    }
+
+    // Seven-segment digits like a CD player: 5 wide, 11 tall, with the unlit segments faintly visible.
+    void DrawTimer() {
+        double at = cap.Own ? player.Position : track.Time.Now, length = cap.Own ? player.Length : track.Time.Length;
+        timer = "";
+        if (length > 0 || cap.Own && player.Files.Count > 0) {
+            int s = (int)(set.TimeLeft ? Math.Ceiling(Math.Max(0, length - at)) : at), total = (int)Math.Ceiling(length);
+            string mins = total >= 3600 ? s / 3600 + ":" + (s / 60 % 60).ToString("00") : (s / 60).ToString(total >= 600 ? "00" : "0");
+            timer = (set.TimeLeft ? "-" : " ") + mins + ":" + (s % 60).ToString("00");
+        }
+        if (timer == drawnTimer) return;
+        drawnTimer = timer;
+        ledW = 0;
+        if (timer == "") return;
+        foreach (char c in timer) ledW += c == ':' ? 3 : 6;
+        ledW += 4;
+        var art = new int[ledW * 13];
+        // Segments lit for each digit: top, top right, bottom right, bottom, bottom left, top left, middle.
+        int[] digits = { 0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F };
+        int[,] box = { { 1, 0, 3, 1 }, { 4, 1, 1, 4 }, { 4, 6, 1, 4 }, { 1, 10, 3, 1 }, { 0, 6, 1, 4 }, { 0, 1, 1, 4 }, { 1, 5, 3, 1 } };
+        int x0 = 3;
+        foreach (char c in timer) {
+            if (c == ':') { art[4 * ledW + x0] = art[8 * ledW + x0] = -1; x0 += 3; continue; }
+            int lit = c == '-' ? 0x40 : c == ' ' ? 0 : digits[c - '0'];
+            for (int i = 0; i < 7; i++) {
+                if ((c == '-' || c == ' ') && i != 6) continue;
+                for (int y = 0; y < box[i, 3]; y++)
+                    for (int x = 0; x < box[i, 2]; x++)
+                        art[(1 + box[i, 1] + y) * ledW + x0 + box[i, 0] + x] = (lit >> i & 1) != 0 ? -1 : 0x40FFFFFF;
+            }
+            x0 += 6;
+        }
+        ledTex.Set(ledW, 13, art);
+    }
+
     // Draws the title one bit per pixel, so it stays chunky when blown up.
     void DrawTitle() {
-        string text = track.Current.Text;
-        if (text == "") text = "Spotify";
-        string key = text + "|" + Inner.Width;
+        string text = Now.Text;
+        if (text == "") text = cap.Own ? "MP3" : "Spotify";
+        int room = Inner.Width - ledW * textPx - artW;
+        string key = text + "|" + room;
         if (key == drawnText) return;
         drawnText = key;
         scroll = 0;
@@ -806,7 +956,7 @@ class VizForm : Form {
             fmt.FormatFlags |= StringFormatFlags.MeasureTrailingSpaces | StringFormatFlags.NoWrap;
             pg.TextRenderingHint = System.Drawing.Text.TextRenderingHint.SingleBitPerPixelGridFit;
             int w = (int)Math.Ceiling(pg.MeasureString(text, font, 99999, fmt).Width) + 2;
-            if (w * textPx > Inner.Width) {
+            if (w * textPx > room) {
                 text += "    ***    ";
                 w = (int)Math.Ceiling(pg.MeasureString(text, font, 99999, fmt).Width);
             }
@@ -839,7 +989,7 @@ class VizForm : Form {
         }
         GL.ActiveTexture(0x84C0);
         canvasTex.Set(gridW, gridH, pixels);
-        if (set.Title) DrawTitle();
+        if (set.Title) { DrawTimer(); DrawCover(); DrawTitle(); }
         if (buttonShow > 0) DrawButtons();
 
         turn = 1 - turn;
@@ -848,6 +998,8 @@ class VizForm : Form {
         scene.Use();
         scene.Tex("uCanvas", 0, canvasTex.Id); scene.Tex("uText", 1, textTex.Id);
         scene.Tex("uGlyph", 2, glyphTex.Id); scene.Tex("uPrev", 3, emit[1 - turn].Id);
+        scene.Tex("uLed", 4, ledTex.Id); scene.Set("uLedW", (double)(set.Title ? ledW : 0));
+        scene.Tex("uCover", 5, coverTex.Id); scene.Set("uArt", set.Title ? artW : 0, textPx, ArtFrame, textPx);
         scene.Set("uRes", w, h);
         scene.Set("uTextSize", textTex.W, textTex.H);
         scene.Set("uBars", barsX, barsY, gridW * block, gridH * block);
@@ -889,12 +1041,13 @@ class VizForm : Form {
         TrackMouse();
         Render(0);
         GL.SwapBuffers(dc);
+        playlist.Tick(theme, Back);
     }
 
     protected override void OnPaint(PaintEventArgs e) { }
 
     // Runs a few seconds without showing a window, then saves the last frame and a log.
-    public void SelfTest(string png, Size size) {
+    public void SelfTest(string png, Size size, int frames) {
         if (!size.IsEmpty) { ClientSize = size; fullScreen = true; }
         int w = ClientSize.Width, h = ClientSize.Height, target;
         var shot = new Texture(false, false);
@@ -902,12 +1055,14 @@ class VizForm : Form {
         GL.GenFramebuffers(1, out target);
         GL.BindFramebuffer(0x8D40, target);
         GL.FramebufferTexture2D(0x8D40, 0x8CE0, 0x0DE1, shot.Id, 0);
-        double max = 0, ms = 0;
-        for (int i = 0; i < 250; i++) {
+        double max = 0, ms = 0, heard = -1;
+        for (int i = 0; i < frames; i++) {
             var t = Stopwatch.StartNew();
             Step(); TrackMouse(); Render(target); GL.glFinish();
-            ms += t.Elapsed.TotalMilliseconds / 250;
+            ms += t.Elapsed.TotalMilliseconds / frames;
             foreach (var b in bars) max = Math.Max(max, b);
+            if (heard < 0 && max > 0.2) heard = clock.Elapsed.TotalSeconds;
+            Application.DoEvents();
             Thread.Sleep(12);
         }
         var data = new int[w * h];
@@ -919,9 +1074,9 @@ class VizForm : Form {
             bmp.Save(png, ImageFormat.Png);
         }
         System.IO.File.WriteAllText(png + ".txt", string.Format(
-            "{0} tallest={1:0.00} bars={2} grid={3}x{4} block={5} frame={6:0.0}ms glerror={7} title={8} art={9} {10}\r\n",
-            cap.Status, max, bars.Length, gridW, gridH, block, ms, GL.glGetError(), track.Current.Text.Length,
-            track.Current.ArtColors == null ? "none" : string.Join(",", Array.ConvertAll(track.Current.ArtColors, c => c.ToString("X6"))), track.Error));
+            "{0} tallest={1:0.00} bars={2} grid={3}x{4} block={5} frame={6:0.0}ms glerror={7} title={8} art={9} heard={11:0.0}s timer=[{12}] cover={13} {10}\r\n",
+            cap.Status, max, bars.Length, gridW, gridH, block, ms, GL.glGetError(), Now.Text.Length,
+            Now.ArtColors == null ? "none" : string.Join(",", Array.ConvertAll(Now.ArtColors, c => c.ToString("X6"))), track.Error, heard, timer, artW > 0 ? coverPx : 0));
     }
 
     protected override void OnHandleDestroyed(EventArgs e) {
@@ -933,16 +1088,19 @@ class VizForm : Form {
 static class Start {
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
 
-    // Options: --pid N (listen to another process), --settings file,
-    // --hover 0-2 (show the window buttons for testing), --selftest out.png, --size 1920x1080 (selftest only, as full screen)
+    // Options: --pid N (listen to another process), --settings file, --open file or folder, --volume 0-100,
+    // --hover 0-2 (show the window buttons for testing), --selftest out.png, --frames N (selftest length), --size 1920x1080 (selftest only, as full screen)
     [STAThread]
     static void Main(string[] args) {
         SetProcessDPIAware();
-        int pid = 0; string test = null; int hover = -1; var size = Size.Empty;
+        int pid = 0; string test = null; int hover = -1; int frames = 250; string open = null; double volume = 1; var size = Size.Empty;
         var set = new Settings { Path = System.IO.Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "SpotifyViz", "settings.txt") };
         for (int i = 0; i + 1 < args.Length; i += 2) {
             if (args[i] == "--pid") pid = int.Parse(args[i + 1]);
+            if (args[i] == "--frames") frames = int.Parse(args[i + 1]);
+            if (args[i] == "--open") open = args[i + 1];
+            if (args[i] == "--volume") volume = int.Parse(args[i + 1]) / 100.0;
             if (args[i] == "--hover") hover = int.Parse(args[i + 1]);
             if (args[i] == "--settings") set.Path = args[i + 1];
             if (args[i] == "--selftest") test = args[i + 1];
@@ -950,8 +1108,9 @@ static class Start {
         }
         set.Load();
         try {
-            var form = new VizForm(new SpotifyCapture(pid), set) { ForceHover = hover };
-            if (test != null) form.SelfTest(test, size);
+            var form = new VizForm(new SpotifyCapture(pid), set, volume) { ForceHover = hover };
+            if (open != null) form.Open(new[] { open }, false);
+            if (test != null) form.SelfTest(test, size, frames);
             else form.RunLoop();
         } catch (Exception e) {
             if (test != null) System.IO.File.WriteAllText(test + ".txt", e.ToString());

@@ -9,9 +9,20 @@ using Windows.Media.Control;
 class TrackInfo {
     public string Text = "";
     public int[] ArtColors;      // three colours, bottom to top; null when there's no artwork
+    public byte[] Art;           // the cover itself, as an image file
+    public void SetArt(byte[] image) { ArtColors = TrackWatcher.Palette(image); Art = image; }
+}
+
+// Where Spotify was in the song when it last told Windows.
+class Timing {
+    public double At, Length;    // seconds
+    public DateTimeOffset When;
+    public bool Playing;
+    public double Now { get { return Math.Max(0, Math.Min(Length, At + (Playing ? (DateTimeOffset.UtcNow - When).TotalSeconds : 0))); } }
 }
 
 class TrackWatcher {
+    public volatile Timing Time = new Timing();
     public volatile TrackInfo Current = new TrackInfo();
     public volatile string Error = "";
 
@@ -22,9 +33,9 @@ class TrackWatcher {
         t.Start();
     }
 
-    static T Wait<T>(IAsyncOperation<T> op) {
+    public static T Wait<T>(IAsyncOperation<T> op, int seconds = 5) {
         for (int i = 0; op.Status == AsyncStatus.Started; i++) {
-            if (i > 500) throw new TimeoutException("Windows media controls didn't answer");
+            if (i > seconds * 100) throw new TimeoutException("Windows didn't answer");
             Thread.Sleep(10);
         }
         return op.GetResults();
@@ -45,20 +56,19 @@ class TrackWatcher {
             GlobalSystemMediaTransportControlsSession spotify = null;
             foreach (var s in manager.GetSessions())
                 if (s.SourceAppUserModelId.IndexOf("spotify", StringComparison.OrdinalIgnoreCase) >= 0) spotify = s;
-            if (spotify == null) { Current = new TrackInfo(); shown = null; }
+            if (spotify == null) { Current = new TrackInfo(); Time = new Timing(); shown = null; }
             else {
+                var line = spotify.GetTimelineProperties();
+                Time = new Timing { At = line.Position.TotalSeconds, Length = line.EndTime.TotalSeconds, When = line.LastUpdatedTime,
+                    Playing = spotify.GetPlaybackInfo().PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing };
                 var m = Wait(spotify.TryGetMediaPropertiesAsync());
-                var parts = new System.Collections.Generic.List<string>();
-                foreach (var part in new[] { m.Artist, m.Title, m.AlbumTitle })
-                    if (!string.IsNullOrWhiteSpace(part)) parts.Add(part.Trim());
-                string text = string.Join("  -  ", parts.ToArray());
-                if (text.Length > 300) text = text.Substring(0, 300);
+                string text = Join(m.Artist, m.Title, m.AlbumTitle);
                 // Artwork often arrives a moment after the title, so look again a few times.
                 if (text != shown) { shown = text; artTries = 4; }
                 if (artTries > 0) {
                     artTries--;
                     var info = new TrackInfo { Text = text };
-                    try { if (m.Thumbnail != null) info.ArtColors = Palette(Read(m.Thumbnail)); }
+                    try { if (m.Thumbnail != null) using (var art = Wait(m.Thumbnail.OpenReadAsync())) info.SetArt(Read(art)); }
                     catch (Exception e) { Error = e.Message; }
                     Current = info;
                 }
@@ -67,8 +77,26 @@ class TrackWatcher {
         }
     }
 
-    static byte[] Read(Windows.Storage.Streams.IRandomAccessStreamReference source) {
-        using (var stream = Wait(source.OpenReadAsync()))
+    static string Join(params string[] all) {
+        var parts = new System.Collections.Generic.List<string>();
+        foreach (var part in all)
+            if (!string.IsNullOrWhiteSpace(part)) parts.Add(part.Trim());
+        string text = string.Join("  -  ", parts.ToArray());
+        return text.Length > 300 ? text.Substring(0, 300) : text;
+    }
+
+    // Tags and cover colours for a music file.
+    public static TrackInfo FromFile(Windows.Storage.StorageFile file, string fallback) {
+        var tags = Wait(file.Properties.GetMusicPropertiesAsync(), 20);
+        var info = new TrackInfo { Text = string.IsNullOrWhiteSpace(tags.Title) ? fallback : Join(tags.Artist, tags.Title, tags.Album) };
+        try {
+            using (var art = Wait(file.GetThumbnailAsync(Windows.Storage.FileProperties.ThumbnailMode.MusicView, 256), 20))
+                if (art != null && art.Type == Windows.Storage.FileProperties.ThumbnailType.Image) info.SetArt(Read(art));
+        } catch (Exception) { }
+        return info;
+    }
+
+    static byte[] Read(Windows.Storage.Streams.IRandomAccessStream stream) {
         using (var reader = new Windows.Storage.Streams.DataReader(stream.GetInputStreamAt(0))) {
             var load = reader.LoadAsync((uint)stream.Size);
             for (int i = 0; load.Status == AsyncStatus.Started && i < 500; i++) Thread.Sleep(10);
@@ -79,7 +107,7 @@ class TrackWatcher {
     }
 
     // The strongest hues on the cover, brightened enough to work as lights.
-    static int[] Palette(byte[] image) {
+    public static int[] Palette(byte[] image) {
         const int Size = 48, Hues = 24;
         var weight = new double[Hues];
         var hue = new double[Hues];

@@ -23,6 +23,9 @@ class PlaylistForm : Form {
     readonly ToolTip tip = new ToolTip();
     readonly int row, pad, button;
 
+    const int Orange = 0xE0762B;
+    bool console;                      // CRT mode: dressed up like an old game console
+    Bitmap wood;
     Theme theme;
     double back = 1;                   // background opacity
     bool dirty = true, above;          // above = attached to the visualizer's top edge
@@ -45,7 +48,7 @@ class PlaylistForm : Form {
         StartPosition = FormStartPosition.Manual;
         Font = new Font("Tahoma", 9);
         row = Font.Height + 4; pad = row / 3; button = row * 5 / 4;
-        MinimumSize = new Size(120, ListTop + row * 2 + pad);
+        Dress();
         AllowDrop = true;
         DragEnter += delegate(object s, DragEventArgs e) { if (e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect = DragDropEffects.Copy; };
         DragDrop += delegate(object s, DragEventArgs e) { add((string[])e.Data.GetData(DataFormats.FileDrop)); };
@@ -58,6 +61,12 @@ class PlaylistForm : Form {
     }
     protected override void OnPaintBackground(PaintEventArgs e) { }
     protected override void OnPaint(PaintEventArgs e) { }
+
+    void Dress() {
+        console = set.Crt;
+        MinimumSize = new Size(120, ListTop + row * 2 + pad + Front);
+        if (theme != null) { Follow(); ScrollTo(top); }
+    }
 
     // ---- Where the window goes ----
 
@@ -133,14 +142,16 @@ class PlaylistForm : Form {
 
     Rectangle SeekBox { get { return new Rectangle(pad * 2, pad, Width - pad * 4, row); } }
     int ButtonTop { get { return pad + row; } }
-    int ListTop { get { return ButtonTop + button + pad; } }
+    int ButtonHeight { get { return console ? button * 2 : button; } }   // the console has a switch above each label
+    int Front { get { return console ? row * 3 / 2 : 0; } }              // its wooden front
+    int ListTop { get { return ButtonTop + ButtonHeight + pad; } }
     Rectangle ButtonBox(Zone z) {
         int x = z == Zone.Close ? Width - pad - button : pad + (z - Zone.Previous) * button;
-        return new Rectangle(x, ButtonTop, button, button);
+        return new Rectangle(x, ButtonTop, button, ButtonHeight);
     }
     int BarWidth { get { return row / 2; } }
-    Rectangle ListBox { get { return new Rectangle(pad, ListTop, Width - pad * 3 - BarWidth, Height - ListTop - pad); } }
-    Rectangle ScrollBox { get { return new Rectangle(Width - pad - BarWidth, ListTop, BarWidth, Height - ListTop - pad); } }
+    Rectangle ListBox { get { return new Rectangle(pad, ListTop, Width - pad * 3 - BarWidth, Height - ListTop - pad - Front); } }
+    Rectangle ScrollBox { get { return new Rectangle(Width - pad - BarWidth, ListTop, BarWidth, Height - ListTop - pad - Front); } }
     int Rows { get { return Math.Max(1, ListBox.Height / row); } }
     int MaxTop { get { return Math.Max(0, player.Files.Count - Rows); } }
     Rectangle Thumb {
@@ -306,6 +317,7 @@ class PlaylistForm : Form {
     // Called every frame by the visualizer; only redraws when something changed.
     public void Tick(Theme t, double opacity) {
         if (!Visible) return;
+        if (console != set.Crt) Dress();
         if (t != theme || opacity != back) { theme = t; back = opacity; dirty = true; }
         if (Environment.TickCount - polled >= 100) {
             polled = Environment.TickCount;
@@ -353,10 +365,11 @@ class PlaylistForm : Form {
 
     void DrawIcon(Graphics g, Zone z) {
         var b = ButtonBox(z);
+        if (console) { DrawSwitch(g, z, new RectangleF(b.X, b.Y, b.Width, button)); b.Y += button; b.Height = button; }
         if (hover == z) FillRound(g, Rgb(Theme.Mix(theme.Back, theme.Accent2, .5), Math.Max(back, .5)), b, pad);
         float x = b.X + b.Width / 2f, y = b.Y + b.Height / 2f, s = button * .22f;
         for (int pass = back < 1 ? 0 : 1; pass < 2; pass++) {
-            var c = pass == 0 ? Rgb(0, .7 * (1 - back)) : Rgb(hover == z ? theme.Peak : theme.Accent, 1);
+            var c = pass == 0 ? Rgb(0, .7 * (1 - back)) : Rgb(hover == z ? theme.Peak : console ? Orange : theme.Accent, 1);
             float w = Math.Max(2, button * .09f) + (pass == 0 ? 2 : 0);
             using (var pen = new Pen(c, w) { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round })
             using (var brush = new SolidBrush(c))
@@ -378,6 +391,64 @@ class PlaylistForm : Form {
         }
     }
 
+    // A metal flip switch in a dark slot. Play stays down while music plays, the others only while they're pressed.
+    void DrawSwitch(Graphics g, Zone z, RectangleF b) {
+        bool down = z == Zone.Play && player.Playing || held == z;
+        double solid = Math.Max(back, .6);                                 // still easy to find when see-through
+        float w = b.Width * .34f, h = b.Height * .92f, x = b.X + (b.Width - w) / 2, y = b.Y + (b.Height - h) / 2;
+        FillRound(g, Rgb(0x050505, solid), new RectangleF(x, y, w, h), w);
+        var lever = new RectangleF(x + 1, down ? y + h * .42f : y, w - 2, h * .58f);
+        using (var path = Round(lever, w * .7f))
+        using (var metal = new LinearGradientBrush(new RectangleF(lever.X - 1, lever.Y, lever.Width + 2, lever.Height), Color.Black, Color.White, 0f)) {
+            metal.InterpolationColors = new ColorBlend(4) { Positions = new[] { 0, .35f, .6f, 1 },
+                Colors = new[] { Rgb(0x6E7074, solid), Rgb(0xF4F5F7, solid), Rgb(0xB4B7BC, solid), Rgb(0x55575B, solid) } };
+            g.FillPath(metal, path);
+        }
+        using (var shade = new Pen(Rgb(0x303236, solid))) { float ly = down ? lever.Bottom - 2.5f : lever.Y + 2.5f; g.DrawLine(shade, lever.X + 2, ly, lever.Right - 2, ly); }   // the lip at its end
+    }
+
+    // Ribbed black plastic, an orange line around the switches, and woodgrain along the front.
+    void DrawConsole(Graphics g, GraphicsPath shape) {
+        g.SetClip(shape);
+        g.SmoothingMode = SmoothingMode.None;
+        using (var dark = new SolidBrush(Rgb(0x070707, back)))
+        using (var light = new SolidBrush(Rgb(0x2B2B2B, back)))
+            for (int y = 2; y < ListTop - pad / 2; y += 4) { g.FillRectangle(dark, 0, y, Width, 1); g.FillRectangle(light, 0, y + 1, Width, 1); }
+        int h = Front - pad / 2;
+        if (wood == null || wood.Width != Width || wood.Height != h) {
+            if (wood != null) wood.Dispose();
+            wood = Grain(Width, h);
+        }
+        using (var fade = new ImageAttributes()) {
+            fade.SetColorMatrix(new ColorMatrix { Matrix33 = (float)back });
+            g.DrawImage(wood, new Rectangle(0, Height - h, Width, h), 0, 0, Width, h, GraphicsUnit.Pixel, fade);
+        }
+        using (var gap = new SolidBrush(Rgb(0x000000, back))) g.FillRectangle(gap, 0, Height - h - 2, Width, 2);
+        g.ResetClip();
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var line = Round(new RectangleF(pad / 2f, ButtonTop - 1.5f, Width - pad, ButtonHeight + 3), pad))
+        using (var pen = new Pen(Rgb(Orange, Math.Max(back, .5)))) g.DrawPath(pen, line);
+    }
+
+    static Bitmap Grain(int w, int h) {
+        var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+        var data = new int[w * h];
+        var dice = new Random(2600);
+        var streak = new double[h * 3 + 8];
+        for (int i = 0; i < streak.Length; i++) streak[i] = dice.NextDouble();
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) {
+                double at = y + 4 + 2.2 * Math.Sin(x * .011) + 1.1 * Math.Sin(x * .037 + 1), f = at - Math.Floor(at);
+                int i = (int)at;
+                double t = (streak[i] * (1 - f) + streak[i + 1] * f) * (1 - .35 * y / h) + (y < 2 ? .35 : 0);   // lit along the top edge
+                data[y * w + x] = unchecked((int)0xFF000000) | Theme.Mix(0x3A1C0B, 0x9C5A2A, Math.Min(1, t));
+            }
+        var d = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+        Marshal.Copy(data, 0, d.Scan0, data.Length);
+        bmp.UnlockBits(d);
+        return bmp;
+    }
+
     void Draw() {
         dirty = false;
         int w = Width, h = Height;
@@ -388,8 +459,8 @@ class PlaylistForm : Form {
                 g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
                 // Windows ignores clicks on fully clear pixels, so the background never quite reaches zero.
                 using (var shape = Round(new RectangleF(.5f, .5f, w - 1, h - 1), pad * 2))
-                using (var fill = new SolidBrush(Rgb(theme.Back, Math.Max(back, 1 / 255.0))))
-                using (var edge = new Pen(Rgb(Theme.Mix(theme.Back, 0xFFFFFF, .25), back))) { g.FillPath(fill, shape); g.DrawPath(edge, shape); }
+                using (var fill = new SolidBrush(Rgb(console ? 0x141414 : theme.Back, Math.Max(back, 1 / 255.0))))
+                using (var edge = new Pen(Rgb(Theme.Mix(theme.Back, 0xFFFFFF, .25), back))) { g.FillPath(fill, shape); if (console) DrawConsole(g, shape); g.DrawPath(edge, shape); }
 
                 // Position slider, in the bar colours.
                 var box = SeekBox;
@@ -417,7 +488,7 @@ class PlaylistForm : Form {
                 float room = ButtonBox(Zone.Close).X - ButtonBox(Zone.Open).Right - pad;
                 if (length > 0 && g.MeasureString(time, Font).Width <= room)
                     using (var right = new StringFormat(left) { Alignment = StringAlignment.Far })
-                        Write(g, time, new RectangleF(ButtonBox(Zone.Open).Right, ButtonTop, room, button), theme.Accent, right);
+                        Write(g, time, new RectangleF(ButtonBox(Zone.Open).Right, ButtonTop, room, ButtonHeight), theme.Accent, right);
 
                 var list = ListBox;
                 if (player.Files.Count == 0) Write(g, "Drop music here", new RectangleF(list.X, list.Y, list.Width, row), theme.Accent, left);

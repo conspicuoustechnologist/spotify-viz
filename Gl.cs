@@ -362,10 +362,10 @@ void main(){
         float outside = -box(mid, uOuter, uRound), lip = uBezel*.38;
         vec3 plastic = vec3(.125,.13,.145)*(1.+.25*gl_FragCoord.y/uOuter.y) + (hash(gl_FragCoord.xy)-.5)*.012;
         vec2 tl = vec2(gl_FragCoord.x, uOuter.y-gl_FragCoord.y);         // from the top left corner
-        if (uPanel>0.) {                 // woodgrain cabinet instead of plastic
-            float s = max(1., uBezel/14.), y = tl.y/s+2.5*sin(tl.x/s*.013)+1.2*sin(tl.x/s*.041+2.);
-            float grain = .5+.25*sin(y*.9)+.15*sin(y*2.3+1.)+.1*sin(y*5.1);
-            plastic = mix(vec3(.17,.085,.04), vec3(.36,.20,.10), grain)+(hash(floor(vec2(tl.x/s*.12,tl.y/s)))-.5)*.035;
+        if (uPanel>0.) {                 // glossy cream plastic, like a 70s portable
+            float h = tl.y/uOuter.y, rim = -box(mid, uOuter, uRound)/uBezel;
+            plastic = mix(vec3(.93,.87,.70), vec3(.74,.65,.46), h) + (hash(gl_FragCoord.xy)-.5)*.01;
+            plastic += vec3(1.,.85,.65)*.28*exp(-pow((rim-.32)/.10,2.))*smoothstep(.35,0.,h);   // shine along the top
         }
         plastic += .16*lit(mid,uOuter,uRound)*(1.-smoothstep(0.,uBezel*.22,outside));
         float slope = 1.-smoothstep(lip*.8,lip,glass);

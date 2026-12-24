@@ -34,11 +34,11 @@ Run `SpotifyViz.exe` and play something. There is nothing to install. The app is
 
 Drop files or a folder on the window, or right-click and pick "Open files" or "Open folder". That starts a new list. Drop onto the playlist window to add to the list instead. Double-click a song to play it, and press `Delete` to take songs off the list (the files stay where they are). Use `Ctrl` or `Shift` to select several, and drag them to change the order. "Back to Spotify" in the right-click menu switches back.
 
-The list shows how long each song is. The playlist sticks to the visualizer and uses the same theme and see-through setting. It has its own size, so drag its edges to resize it. Drag it away by the empty space at the top to make it float, and drag it back to the top or bottom edge to attach it again. Drag the slider to move around in the song.
+The list shows how long each song is. In CRT mode it looks like an old game console, with flip switches and a wooden front. The playlist sticks to the visualizer and uses the same theme and see-through setting. It has its own size, so drag its edges to resize it. Drag it away by the empty space at the top to make it float, and drag it back to the top or bottom edge to attach it again. Drag the slider to move around in the song.
 
 ## Karaoke mode
 
-Press `L` to turn it on or off, for Spotify or your own files. The lyrics come from [LRCLIB](https://lrclib.net), a free site where people submit lyrics, so some songs have none and some timings are a little off. If a song's lyrics aren't timed, use the mouse wheel over them to scroll.
+Press `L` to turn it on or off, for Spotify or your own files. The lyrics come from [LRCLIB](https://lrclib.net), a free site where people submit lyrics, so some songs have none and some timings are a little off. If a song's lyrics aren't timed, there's a small down arrow next to them. Click the lyrics for the next lines, or use the mouse wheel over them to go back or ahead.
 
 While it's on, each song's artist and title are sent to that site to find them. The answers are kept in `%APPDATA%\SpotifyViz\lyrics`, so a song isn't normally looked up twice. Your own files need artist and title tags for this to work.
 

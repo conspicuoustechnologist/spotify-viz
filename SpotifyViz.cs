@@ -306,8 +306,12 @@ class Theme {
 
     public static Theme FromArt(int[] c) {
         if (c == null) return All[1];
-        return new Theme { Name = "Album art", Back = Mix(0x040406, c[0], 0.03), Dots = Mix(0x08080C, c[0], 0.13), Peak = Mix(c[2], 0xFFFFFF, 0.6),
-            Accent = c[1], Accent2 = c[0], Glow = 0.9, Stops = new[] { c[2], c[1], c[0] } };
+        var stops = new int[c.Length - 2];
+        Array.Copy(c, 2, stops, 0, stops.Length);
+        // Text and grid lines use the main colour. Deep blue is hard to read on black, so dark ones are lightened.
+        double light = (.30 * (c[0] >> 16 & 255) + .59 * (c[0] >> 8 & 255) + .11 * (c[0] & 255)) / 255;
+        return new Theme { Name = "Album art", Back = Mix(0x040406, c[0], 0.03), Dots = Mix(0x08080C, c[0], 0.13), Peak = Mix(stops[0], 0xFFFFFF, 0.6),
+            Accent = Mix(c[0], 0xFFFFFF, Math.Max(0, .4 - light)), Accent2 = c[1], Glow = 0.9, Stops = stops };
     }
 
     public static int Mix(int from, int to, double t) {
@@ -418,6 +422,8 @@ class VizForm : Form {
     double creditShow;                // 0 to 1 as they fade in and out
     string drawnCredits;
     int wordsTop, wordRows;           // untimed lyrics: first row shown, and how many rows there are
+    int wordsGoal;                    // the row to show once the current ones have faded out
+    bool wordsPressed;
     Lyrics wrapped;
     int wrappedFor;
     readonly System.Collections.Generic.List<string> rowsOfWords = new System.Collections.Generic.List<string>();
@@ -575,7 +581,7 @@ class VizForm : Form {
             lyrics.Checked = set.Lyrics; mtv.Checked = set.Mtv;
             string state = finder.State;
             lyrics.Text = "Karaoke mode" + (!set.Lyrics ? " (looks lyrics up on lrclib.net)" : state == "searching" ? " (searching)" : state == "none" ? " (no lyrics for this song)"
-                : state == "offline" ? " (can't reach lrclib.net)" : state == "plain" ? " (not timed, use the mouse wheel on them)" : "");
+                : state == "offline" ? " (can't reach lrclib.net)" : state == "plain" ? " (not timed, click them for the next lines)" : "");
             led.Checked = set.Led; title.Checked = set.Title; rain.Checked = set.Rain; grid.Checked = set.Grid;
             crt.Checked = set.Crt; see.Checked = set.See; top.Checked = set.OnTop;
             for (int i = 0; i < themes.DropDownItems.Count; i++) ((ToolStripMenuItem)themes.DropDownItems[i]).Checked = i == set.Theme;
@@ -630,8 +636,8 @@ class VizForm : Form {
 
     protected override bool ProcessCmdKey(ref Message msg, Keys key) { return Do(key) || base.ProcessCmdKey(ref msg, key); }
     protected override void OnMouseWheel(MouseEventArgs e) {
-        // Over untimed lyrics the wheel scrolls them. Anywhere else it resizes.
-        if (wordRows > 0 && words.Contains(e.X - Bezel, e.Y - Bezel)) wordsTop -= Math.Sign(e.Delta);
+        // Over untimed lyrics the wheel moves them back or ahead. Anywhere else it resizes.
+        if (OnWords(e.Location)) wordsGoal = TopRow(wordsGoal - Math.Sign(e.Delta));
         else Rescale(Math.Sign(e.Delta));
     }
 
@@ -641,6 +647,8 @@ class VizForm : Form {
         if (pressed >= 0) return;
         timerPressed = TimerBox.Contains(e.Location);
         if (timerPressed) return;
+        wordsPressed = OnWords(e.Location);
+        if (wordsPressed) return;
         if (e.Clicks == 2) { ToggleFullScreen(); return; }
         if (fullScreen) return;
         ReleaseCapture();
@@ -657,6 +665,8 @@ class VizForm : Form {
         pressed = -1;
         if (timerPressed && TimerBox.Contains(e.Location)) { set.TimeLeft = !set.TimeLeft; set.Save(); }
         timerPressed = false;
+        if (wordsPressed && OnWords(e.Location)) wordsGoal = TopRow(wordsGoal + LyricRows);   // on to the next lines
+        wordsPressed = false;
         base.OnMouseUp(e);
     }
 
@@ -720,12 +730,12 @@ class VizForm : Form {
         base.OnFormClosing(e);
     }
 
-    static int TextPx(int width) { return width < W * Block ? 1 : 2 + (width - W * Block) / 500; }
+    static int TextPx(int width) { return width < W * Block ? 1 : 2 + (width - W * Block) / 1000; }
     const int StripRows = 15;         // height of the title strip in text pixels; the title itself is 13
     int StripFor(int width) { return set.Title ? TextPx(width) * StripRows : 0; }
     // Karaoke mode's strip, below the title.
     const int LyricRows = 3;
-    static int LyricPx(int width) { return Math.Max(width < 300 ? 10 : 12, Math.Min(64, width / 48)); }
+    static int LyricPx(int width) { return Math.Max(width < 300 ? 10 : 11, Math.Min(64, width / 66)); }
     static int LyricRowH(int width) { return LyricPx(width) * 5 / 4; }
     int LyricsFor(int width) { return set.Lyrics ? LyricRowH(width) * LyricRows + LyricPx(width) / 2 : 0; }
     // Thickness of the CRT's plastic surround, which goes around the picture instead of over it.
@@ -1107,7 +1117,11 @@ class VizForm : Form {
         SetTexture(creditTex, bmp);
     }
 
-    // Timed lyrics show the current line with the next one dimmer below. Untimed ones show as a block to scroll.
+    // Whether this is on lyrics that need clicking to move along.
+    bool OnWords(Point p) { return wordRows > 0 && words.Contains(p.X - Bezel, p.Y - Bezel); }
+    int TopRow(int row) { return Math.Max(0, Math.Min(wordRows - LyricRows, row)); }
+
+    // Timed lyrics show the current line with the next one dimmer below. Untimed ones wait for a click, with an arrow to say so.
     void DrawLyrics() {
         var info = Now;
         if (set.Lyrics && info.Text != "") finder.Want(info.Artist, info.Title, info.Album, cap.Own ? player.Length : track.Time.Length);
@@ -1142,15 +1156,18 @@ class VizForm : Form {
                 bright = show.Count;
                 if (next < found.Lines.Length) Wrap(pg, font, fmt, found.Lines[next], room, show);
             } else {
+                room = Math.Max(20, width - px * 4);                       // leaves space for the arrow
                 if (wrapped != found || wrappedFor != room * 100 + px) {
-                    if (wrapped != found) wordsTop = 0;
+                    if (wrapped != found) wordsTop = wordsGoal = 0;
                     wrapped = found; wrappedFor = room * 100 + px;
                     rowsOfWords.Clear();
                     foreach (var line in found.Lines) Wrap(pg, font, fmt, line, room, rowsOfWords);
                 }
                 wordRows = rowsOfWords.Count;
-                lineShow = 1;
-                wordsTop = Math.Max(0, Math.Min(wordRows - LyricRows, wordsTop));
+                wordsGoal = TopRow(wordsGoal);
+                lineShow = Math.Max(0, Math.Min(1, lineShow + (wordsGoal != wordsTop ? -1 : 1) * delta / .15));
+                if (lineShow <= 0) wordsTop = wordsGoal;
+                wordsTop = TopRow(wordsTop);
                 key = "u" + wordsTop + "|" + width + "|" + vizH + "|" + y + "|" + theme.Accent + "|" + found.GetHashCode();
                 if (key == drawnWords) return;
                 show = rowsOfWords.GetRange(wordsTop, Math.Min(LyricRows, wordRows - wordsTop));
@@ -1167,6 +1184,12 @@ class VizForm : Form {
                     int c = i < bright ? Theme.Mix(theme.Accent, 0xFFFFFF, .4) : Theme.Mix(theme.Accent, 0x000000, .3);
                     for (int n = 0; n < 9; n++)
                         if (n != 4) g.DrawString(show[i], font, dark, new RectangleF((n % 3 - 1) * rim, i * rowH + (n / 3) * rim, width, rowH), fmt);
+                    if (i == LyricRows - 1 && found.Times == null && wordsTop < TopRow(wordRows))
+                        using (var ink = new SolidBrush(Color.FromArgb(255, c >> 16 & 255, c >> 8 & 255, c & 255))) {
+                            float ax = width - px * 1.2f, ay = i * rowH + rim + px * .4f, half = px * .4f;
+                            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                            g.FillPolygon(ink, new[] { new PointF(ax - half, ay), new PointF(ax + half, ay), new PointF(ax, ay + half * 1.3f) });
+                        }
                     using (var ink = new SolidBrush(Color.FromArgb(255, c >> 16 & 255, c >> 8 & 255, c & 255)))
                         g.DrawString(show[i], font, ink, new RectangleF(0, i * rowH + rim, width, rowH), fmt);
                 }
@@ -1289,10 +1312,10 @@ class VizForm : Form {
             bmp.Save(png, ImageFormat.Png);
         }
         System.IO.File.WriteAllText(png + ".txt", string.Format(
-            "{0} tallest={1:0.00} bars={2} grid={3}x{4} block={5} frame={6:0.0}ms glerror={7} title={8} art={9} heard={11:0.0}s timer=[{12}] cover={13} lyrics={14} rows={15} panel={24} dial={25:0.00} fade={23:0.00} words={16} drawn={17} credits={18} label=[{22}] show={19:0.00} tile={20},{21:0.000} {10}\r\n",
+            "{0} tallest={1:0.00} bars={2} grid={3}x{4} block={5} frame={6:0.0}ms glerror={7} title={8} art={9} heard={11:0.0}s timer=[{12}] cover={13} lyrics={14} rows={15} top={26} panel={24} dial={25:0.00} fade={23:0.00} words={16} drawn={17} credits={18} label=[{22}] show={19:0.00} tile={20},{21:0.000} {10}\r\n",
             cap.Status, max, bars.Length, gridW, gridH, block, ms, GL.glGetError(), Now.Text.Length,
             Now.ArtColors == null ? "none" : string.Join(",", Array.ConvertAll(Now.ArtColors, c => c.ToString("X6"))), track.Error, heard, timer, artW > 0 ? coverPx : 0,
-            finder.State, wordRows, words, (drawnWords ?? "").GetHashCode(), credits, creditShow, tileX, tileOut ? tileY - last % 3600 * GridSpeed : -1, labels.Found, wordsShow * lineShow, Panel, dial));
+            finder.State, wordRows, words, (drawnWords ?? "").GetHashCode(), credits, creditShow, tileX, tileOut ? tileY - last % 3600 * GridSpeed : -1, labels.Found, wordsShow * lineShow, Panel, dial, wordsTop));
     }
 
     protected override void OnHandleDestroyed(EventArgs e) {

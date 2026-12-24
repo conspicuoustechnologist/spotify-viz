@@ -9,7 +9,7 @@ using Windows.Media.Control;
 class TrackInfo {
     public string Text = "", Artist = "", Title = "", Album = "", Label = "";    // Label = record label, which only files have
     public void Name(string artist, string title, string album) { Artist = (artist ?? "").Trim(); Title = (title ?? "").Trim(); Album = (album ?? "").Trim(); }
-    public int[] ArtColors;      // three colours, bottom to top; null when there's no artwork
+    public int[] ArtColors;      // the main colour, a second one, then the bar colours from top to bottom; null when there's no artwork
     public byte[] Art;           // the cover itself, as an image file
     public void SetArt(byte[] image) { ArtColors = TrackWatcher.Palette(image); Art = image; }
 }
@@ -110,11 +110,10 @@ class TrackWatcher {
         }
     }
 
-    // The strongest hues on the cover, brightened enough to work as lights.
+    // Every hue on the cover, brightened enough to work as lights, each getting as much of the bars as it has of the cover.
     public static int[] Palette(byte[] image) {
-        const int Size = 48, Hues = 24;
+        const int Size = 48, Hues = 24, Steps = 32;
         var weight = new double[Hues];
-        var hue = new double[Hues];
         double total = 0;
         using (var ms = new MemoryStream(image))
         using (var full = new Bitmap(ms))
@@ -123,26 +122,56 @@ class TrackWatcher {
                 for (int x = 0; x < Size; x++) {
                     Color c = small.GetPixel(x, y);
                     double max = Math.Max(c.R, Math.Max(c.G, c.B)) / 255.0, min = Math.Min(c.R, Math.Min(c.G, c.B)) / 255.0;
-                    double w = (max - min) * max;
                     if (max - min < 0.12) continue;
-                    int bin = (int)(c.GetHue() / 360 * Hues) % Hues;
-                    weight[bin] += w; hue[bin] += w * c.GetHue(); total += w;
+                    double w = Math.Sqrt((max - min) * max);                // dull colours count for less, but still count
+                    weight[(int)(c.GetHue() / 360 * Hues) % Hues] += w; total += w;
                 }
-        if (total < Size * Size * 0.012) return new[] { 0x5A6072, 0xA8B0C4, 0xFFFFFF };   // black and white cover
-        var picks = new System.Collections.Generic.List<double>();
-        double first = 0;
-        for (int n = 0; n < 3; n++) {
-            int best = 0;
-            for (int i = 1; i < Hues; i++) if (weight[i] > weight[best]) best = i;
-            if (n == 0) first = weight[best];
-            if (weight[best] <= 0 || weight[best] < first * 0.08) break;
-            picks.Add(hue[best] / weight[best]);
-            for (int d = -2; d <= 2; d++) weight[(best + d + Hues) % Hues] = 0;
+        if (total < Size * Size * 0.03) return new[] { 0xA8B0C4, 0x5A6072, 0xFFFFFF, 0xA8B0C4, 0x5A6072 };   // black and white cover
+        double kept = 0;
+        for (int i = 0; i < Hues; i++) { if (weight[i] < total * 0.02) weight[i] = 0; kept += weight[i]; }
+
+        // The main colour is the strongest group of neighbouring hues. The second is the strongest one that looks different.
+        Func<int, double> group = i => weight[i] * 1.01 + weight[(i + 1) % Hues] + weight[(i + Hues - 1) % Hues];
+        int first = 0, second = -1;
+        for (int i = 1; i < Hues; i++) if (weight[i] > 0 && group(i) > group(first)) first = i;
+        for (int i = 0; i < Hues; i++) {
+            int apart = Math.Abs(i - first);
+            if (weight[i] > 0 && Math.Min(apart, Hues - apart) >= 3 && (second < 0 || group(i) > group(second))) second = i;
         }
-        if (picks.Count == 1) return new[] { Hsv(picks[0], 0.95, 0.75), Hsv(picks[0], 0.85, 1), Hsv(picks[0], 0.15, 1) };
-        if (picks.Count == 2) return new[] { Hsv(picks[0], 0.9, 0.95), Hsv(picks[1], 0.85, 1), Hsv(picks[1], 0.3, 1) };
-        return new[] { Hsv(picks[0], 0.9, 0.95), Hsv(picks[1], 0.85, 1), Hsv(picks[2], 0.75, 1) };
+
+        // Go around the colour wheel, starting after the widest gap, so neighbouring colours blend.
+        int start = 0, widest = -1;
+        for (int i = 0; i < Hues; i++) {
+            if (weight[i] == 0) continue;
+            int gap = 0;
+            while (gap < Hues - 1 && weight[(i + Hues - 1 - gap) % Hues] == 0) gap++;
+            if (gap > widest) { widest = gap; start = i; }
+        }
+        double before = 0;
+        for (int i = start; i != first; i = (i + 1) % Hues) before += weight[i];
+        bool flip = before + weight[first] / 2 > kept / 2;                  // the main colour goes toward the bottom
+
+        var colors = new int[Steps + 2];
+        colors[0] = Lamp(first);
+        colors[1] = second < 0 ? Hsv(first * 15 + 7.5, 0.95, 0.7) : Lamp(second);
+        for (int n = 0; n < Steps; n++) {
+            // The top of a bar is lit less often than the bottom, so colours up there get more height
+            // to make up for it. The cube comes from measuring how high the bars go in real songs.
+            double up = (n + 0.5) / Steps, share = 1 - Math.Pow(1 - up, 3), sum = 0;
+            if (flip) share = 1 - share;
+            int hue = start;
+            for (int k = 0; k < Hues; k++) {
+                int i = (start + k) % Hues;
+                if (weight[i] == 0) continue;
+                hue = i;
+                sum += weight[i] / kept;
+                if (sum >= share) break;
+            }
+            colors[Steps + 1 - n] = Lamp(hue);
+        }
+        return colors;
     }
+    static int Lamp(int hue) { return Hsv(hue * 15 + 7.5, 0.88, 1); }
 
     static int Hsv(double h, double s, double v) {
         int rgb = 0;

@@ -10,7 +10,7 @@ A Winamp-style spectrum analyzer for Windows that only listens to Spotify.
 
 - Classic Winamp bars or stacked LEDs, with more bars as the window grows
 - Themes: Winamp classic, Neon, Conspicuous Technologist, and colors taken from the album art
-- CRT mode, a synthwave grid, code rain, and a see-through mode with adjustable bars
+- CRT mode, a synthwave grid, code rain, and an adjustable see-through mode
 - Shows the artist, title and album
 - Ignores every other app, so notifications and browser tabs don't move the bars
 - Remembers your settings

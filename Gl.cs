@@ -162,8 +162,8 @@ static class Shaders {
 uniform sampler2D uCanvas, uText, uGlyph, uPrev;
 uniform vec2 uRes, uTextSize;
 uniform vec4 uBars;                  // canvas position and size in pixels
-uniform float uBlock, uHorizon, uVizH, uTextPx, uScroll, uTime, uRainT, uDecay, uRainPx, uSolid;
-uniform int uSee, uRain;
+uniform float uBlock, uHorizon, uVizH, uTextPx, uScroll, uTime, uRainT, uDecay, uRainPx, uSolid, uBack;   // uSolid, uBack: how opaque the bars and background are
+uniform int uRain;
 uniform vec3 uBg, uAccent, uAccent2;
 layout(location=0) out vec4 scene;
 layout(location=1) out vec4 emit;
@@ -181,13 +181,12 @@ float letter(vec2 t){
 }
 void main(){
     vec2 p = vec2(gl_FragCoord.x, uRes.y-gl_FragCoord.y);
-    vec3 col = uBg, e = vec3(0);
-    float a = uSee==1 ? 0. : 1.;
-    if (uSee==1) col = vec3(0);
+    vec3 col = uBg*uBack, e = vec3(0);   // colours are multiplied by their opacity throughout
+    float a = uBack;
     if (p.y < uVizH) {
         float hz = uHorizon>0. ? uHorizon : uVizH;
         bool floorOn = uHorizon>0.;
-        if (floorOn && p.y<hz && uSee==0) col += uAccent2*.30*exp(-(hz-p.y)/(uVizH*.16));
+        if (floorOn && p.y<hz) col += uBack*uAccent2*.30*exp(-(hz-p.y)/(uVizH*.16));
         if (uRain==1 && p.y<hz) {
             vec2 g = floor(p/uRainPx), cell = g/vec2(8,12); vec2 id = floor(cell);
             float rows = ceil(hz/uRainPx/12.), h = hash(vec2(id.x,7.)), len = 6.+h*14.;
@@ -209,7 +208,7 @@ void main(){
             vec2 l = clamp(1.-abs(fract(g-.5)-.5)/w, 0., 1.);
             l *= clamp(.45/w, 0., 1.);
             float k = max(l.x,l.y)*smoothstep(0.,.25,d);
-            if (uSee==0) col = mix(uBg+uAccent2*.10*(1.-d), col, d);
+            col = mix((uBg+uAccent2*.10*(1.-d))*uBack, col, d);
             vec4 m = canvas(vec2(p.x, hz-(p.y-hz)*1.5));
             float shine = m.a*uSolid*.42*(1.-d)*(1.-d);
             vec3 mirror = m.rgb*shine;
@@ -221,7 +220,7 @@ void main(){
         vec4 b = canvas(p);
         // Lit pixels are opaque; dots and unlit LEDs are half alpha and don't glow.
         if (b.a>.75) { col = mix(col, b.rgb, uSolid); a = mix(a, 1., uSolid); e = b.rgb*uSolid; }
-        else if (b.a>.25) col = b.rgb;
+        else if (b.a>.25) col = b.rgb*uBack;
         if (uDecay>0.) {
             vec3 old = max(texelFetch(uPrev, ivec2(gl_FragCoord.xy), 0).rgb*uDecay-.004, 0.);
             e = max(e, old);
@@ -234,7 +233,8 @@ void main(){
         if (over>0.) t.x = mod(t.x, uTextSize.x);
         k = letter(t);
         s = max(max(letter(t+vec2(1,0)),letter(t-vec2(1,0))), max(letter(t+vec2(0,1)),letter(t-vec2(0,1))));
-        if (uSee==1) a = s*.75;
+        s *= .75*(1.-uBack);             // dark outline, only needed over the desktop
+        col *= 1.-s; a = mix(a, 1., s);
         col = mix(col, uAccent, k); a = max(a,k); e = uAccent*k*.7;
     }
     scene = vec4(min(col,1.), a);
@@ -247,7 +247,7 @@ uniform sampler2D uScene, uEmit, uButtons;
 uniform vec4 uBtn;                   // window buttons: position and size in pixels
 uniform float uBtnPx, uBtnShow;
 uniform vec2 uRes, uOuter;           // picture size, and whole window including the bezel
-uniform float uGlow, uTime, uLine, uBezel, uRound, uEdge;
+uniform float uGlow, uTime, uLine, uBezel, uRound, uEdge, uBack;
 uniform int uCrt, uSee;
 out vec4 color;
 float hash(vec2 p){ p = fract(p*vec2(123.34,456.21)); p += dot(p,p+45.32); return fract(p.x*p.y); }
@@ -310,12 +310,13 @@ void main(){
         col = mix(col, plastic, k); a = mix(a, 1., k);
       } else {                         // full screen: no surround, just the curved picture
         float k = clamp(.5-glass, 0., 1.);
-        col *= k; if (uSee==1) a *= k;
+        col *= k; a = max(a*k, uBack);
       }
     } else if (uEdge>0.) {
         float outside = -box(mid, uOuter, uRound);
         float k = 1.-smoothstep(uEdge-.5, uEdge+.5, outside);
-        col = mix(col, vec3(.2,.205,.23)+.17*lit(mid,uOuter,uRound), k);
+        col = mix(col, vec3(.2,.205,.23)+.17*lit(mid,uOuter,uRound), k*uBack);
+        a = mix(a, 1., k*uBack);
     }
     vec2 q = vec2(gl_FragCoord.x, uOuter.y-gl_FragCoord.y)-uBtn.xy;
     if (uBtnShow>0. && all(greaterThanEqual(q,vec2(0))) && all(lessThan(q,uBtn.zw))) {

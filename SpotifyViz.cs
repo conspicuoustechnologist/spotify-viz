@@ -324,7 +324,7 @@ class Theme {
 
 class Settings {
     public bool Led, Crt, Grid, Rain, Title, See, OnTop = true;
-    public int Clear = 50;            // how see-through the bars are in see-through mode, percent
+    public int Clear = 50;            // how see-through see-through mode is, percent
     public int Theme, Scale = 6, X = int.MinValue, Y;
     public string Path;
 
@@ -462,7 +462,7 @@ class VizForm : Form {
         var slider = new TrackBar { Minimum = 0, Maximum = 90, TickStyle = TickStyle.None, AutoSize = false,
             Size = new Size(200, 30), SmallChange = 5, LargeChange = 10, BackColor = ProfessionalColors.ToolStripDropDownBackground };
         slider.ValueChanged += delegate {
-            amount.Text = "Bar see-through: " + slider.Value + "%";
+            amount.Text = "See-through amount: " + slider.Value + "%";
             if (slider.Value == set.Clear) return;
             set.Clear = slider.Value;
             if (!set.See) { Do(Keys.S); see.Checked = true; }   // moving it means you want to see it
@@ -480,7 +480,7 @@ class VizForm : Form {
         menu.Opening += delegate {
             status.Text = cap.Status;
             slider.Value = set.Clear;
-            amount.Text = "Bar see-through: " + set.Clear + "%";
+            amount.Text = "See-through amount: " + set.Clear + "%";
             led.Checked = set.Led; title.Checked = set.Title; rain.Checked = set.Rain; grid.Checked = set.Grid;
             crt.Checked = set.Crt; see.Checked = set.See; top.Checked = set.OnTop;
             for (int i = 0; i < themes.DropDownItems.Count; i++) ((ToolStripMenuItem)themes.DropDownItems[i]).Checked = i == set.Theme;
@@ -709,7 +709,7 @@ class VizForm : Form {
         scroll += delta * 28;
         Array.Clear(pixels, 0, pixels.Length);
         // Dots and unlit LEDs would sit on top of the backgrounds, so they step aside.
-        bool plain = !set.Rain && !set.See && horizon == 0;
+        bool plain = !set.Rain && horizon == 0;
         if (set.Led) PaintLeds(plain); else PaintBars(plain);
     }
 
@@ -819,6 +819,9 @@ class VizForm : Form {
         }
     }
 
+    // The background fades faster than the bars: it's gone at the slider's end, where the bars are still just visible.
+    double Back { get { return set.See ? 1 - set.Clear / 90.0 : 1; } }
+
     void Render(int target) {
         int fullW = ClientSize.Width, fullH = ClientSize.Height, w = Inner.Width, h = Inner.Height;
         if (fullW < 1 || fullH < 1) return;
@@ -854,7 +857,7 @@ class VizForm : Form {
         scene.Set("uDecay", set.Crt ? Math.Exp(-delta / 0.13) : 0.0);
         scene.Set("uRainPx", vizH >= 400 ? 2.0 : 1.0);
         scene.Set("uSolid", set.See ? 1 - set.Clear / 100.0 : 1.0);
-        scene.Set("uSee", set.See ? 1 : 0); scene.Set("uRain", set.Rain ? 1 : 0);
+        scene.Set("uBack", Back); scene.Set("uRain", set.Rain ? 1 : 0);
         scene.Color("uBg", theme.Back); scene.Color("uAccent", theme.Accent); scene.Color("uAccent2", theme.Accent2);
         GL.glDrawArrays(4, 0, 3);
 
@@ -864,8 +867,8 @@ class VizForm : Form {
         GL.glViewport(0, 0, fullW, fullH);
         finish.Use();
         finish.Set("uOuter", fullW, fullH); finish.Set("uBezel", (double)Bezel);
-        // See-through has no window edge to show, unless the CRT gives it one.
-        bool framed = !fullScreen && (set.Crt || !set.See);
+        finish.Set("uBack", Back);
+        bool framed = !fullScreen;
         finish.Set("uRound", !framed ? 0.0 : set.Crt ? Bezel * 1.1 : Math.Min(12.0, 3 + block * 1.5));
         finish.Set("uEdge", framed ? Math.Max(1.0, Math.Min(3.0, block / 2.0)) : 0.0);
         finish.Tex("uScene", 0, sceneTex.Id); finish.Tex("uEmit", 1, emit[turn].Id);

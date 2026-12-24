@@ -2,6 +2,8 @@
 
 A Winamp-style spectrum analyzer for Windows. It listens only to Spotify, or plays your own music files.
 
+![MTV mode, with the visualizer inside an old TV set](docs/tv.png)
+
 ![Neon theme in full screen with the CRT, synthwave grid and code rain effects](docs/neon-crt-fullscreen.png)
 
 ![Small window in CRT mode with its monitor bezel](docs/crt-window.png)

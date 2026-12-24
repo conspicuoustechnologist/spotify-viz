@@ -372,7 +372,10 @@ void main(){
     }
     if (uStatic>0.) {
         vec2 grain = floor(vec2(uv.x*uRes.x/uLine*.7, uv.y*uRes.y/uLine));
-        float n = hash(grain+vec2(uSeed*13.7,uSeed*7.3)), k = uStatic*(.38+.5*band);
+        float speck = hash(grain+vec2(uSeed*13.7,uSeed*7.3));
+        float reach = mix(14., 110., hash(vec2(grain.y+.5,uSeed*3.1)));     // each row has streaks of its own length
+        float streak = hash(vec2(floor(grain.x/reach+hash(vec2(grain.y,uSeed*5.7))*9.), grain.y+uSeed*11.3));
+        float n = mix(streak, speck, .15), k = uStatic*(.38+.5*band);
         col = mix(col, vec3(n*n*.9), k); a = mix(a, 1., k);
     }
     if (uCrt==1) {

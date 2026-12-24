@@ -368,6 +368,8 @@ class VizForm : Form {
     readonly Settings set;
     readonly Player player;
     readonly PlaylistForm playlist;
+    readonly CoverPopup bigCover = new CoverPopup();
+    double onCover;                   // how long the mouse has been on the small cover
     TrackInfo Now { get { return cap.Own ? player.Info : track.Current; } }
     readonly Analyzer analyzer = new Analyzer();
     double[] levels = new double[0], bars = new double[0], peaks = new double[0], fall = new double[0]; // all 0..1
@@ -639,6 +641,9 @@ class VizForm : Form {
         bool over = Bounds.Contains(at) && WindowFromPoint(at) == Handle;
         bool show = ForceHover >= 0 || over && (!fullScreen || last - mouseMovedAt < 2);
         buttonShow = Math.Max(0, Math.Min(1, buttonShow + (show ? 1 : -1) * delta / 0.15));
+        onCover = ForceHover == 3 || over && MouseButtons == MouseButtons.None && ArtBox.Contains(PointToClient(at)) ? onCover + delta : 0;
+        if (onCover > 0.12 && drawnArt != null) bigCover.ShowFor(this, RectangleToScreen(ArtBox), drawnArt, theme.Accent);
+        else if (bigCover.Visible) bigCover.Hide();
         hot = ForceHover >= 0 ? ForceHover : over ? ButtonAt(PointToClient(at)) : -1;
     }
 
@@ -674,7 +679,7 @@ class VizForm : Form {
     }
 
     static int TextPx(int width) { return width < W * Block ? 1 : 2 + (width - W * Block) / 500; }
-    const int StripRows = 24;         // height of the title strip in text pixels; the title itself is 13
+    const int StripRows = 15;         // height of the title strip in text pixels; the title itself is 13
     int StripFor(int width) { return set.Title ? TextPx(width) * StripRows : 0; }
     // Thickness of the CRT's plastic surround, which goes around the picture instead of over it.
     // Full screen doesn't get one.
@@ -885,6 +890,10 @@ class VizForm : Form {
     // Outer size of the art's outline. Stays clear of the window's bevelled bottom edge.
     int ArtFrame { get { return strip - Math.Max(3, textPx * 2); } }
 
+    Rectangle ArtBox {
+        get { return set.Title && artW > 0 ? new Rectangle(Bezel + Inner.Width - ledW * textPx - artW + textPx, Bezel + vizH, ArtFrame, ArtFrame) : Rectangle.Empty; }
+    }
+
     // Shrinks the album art to the exact size it's shown at, cropped square.
     void DrawCover() {
         var art = Now.Art;
@@ -894,19 +903,9 @@ class VizForm : Form {
         artW = 0;
         if (art == null) return;
         try {
-            using (var ms = new System.IO.MemoryStream(art))
-            using (var full = new Bitmap(ms))
-            using (var wrap = new ImageAttributes()) {
-                var bmp = new Bitmap(size, size, PixelFormat.Format32bppArgb);
-                using (var g = Graphics.FromImage(bmp)) {
-                    int side = Math.Min(full.Width, full.Height);
-                    g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-                    g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
-                    wrap.SetWrapMode(System.Drawing.Drawing2D.WrapMode.TileFlipXY);   // no dark fringe at the edges
-                    g.DrawImage(full, new Rectangle(0, 0, size, size), (full.Width - side) / 2, (full.Height - side) / 2, side, side, GraphicsUnit.Pixel, wrap);
-                }
-                SetTexture(coverTex, bmp);
-            }
+            var bmp = new Bitmap(size, size, PixelFormat.Format32bppArgb);
+            using (var g = Graphics.FromImage(bmp)) CoverPopup.DrawArt(g, art, new Rectangle(0, 0, size, size));
+            SetTexture(coverTex, bmp);
             artW = strip + textPx;
         } catch (ArgumentException) { }                                    // not a picture Windows can read
     }
@@ -1094,7 +1093,7 @@ static class Start {
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
 
     // Options: --pid N (listen to another process), --settings file, --open file or folder, --volume 0-100,
-    // --hover 0-2 (show the window buttons for testing), --selftest out.png, --frames N (selftest length), --size 1920x1080 (selftest only, as full screen)
+    // --hover 0-3 (for testing: pretend the mouse is on a window button, or 3 = the album art), --selftest out.png, --frames N (selftest length), --size 1920x1080 (selftest only, as full screen)
     [STAThread]
     static void Main(string[] args) {
         SetProcessDPIAware();

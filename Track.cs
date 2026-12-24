@@ -90,7 +90,7 @@ class TrackWatcher {
         var tags = Wait(file.Properties.GetMusicPropertiesAsync(), 20);
         var info = new TrackInfo { Text = string.IsNullOrWhiteSpace(tags.Title) ? fallback : Join(tags.Artist, tags.Title, tags.Album) };
         try {
-            using (var art = Wait(file.GetThumbnailAsync(Windows.Storage.FileProperties.ThumbnailMode.MusicView, 256), 20))
+            using (var art = Wait(file.GetThumbnailAsync(Windows.Storage.FileProperties.ThumbnailMode.MusicView, 512), 20))
                 if (art != null && art.Type == Windows.Storage.FileProperties.ThumbnailType.Image) info.SetArt(Read(art));
         } catch (Exception) { }
         return info;

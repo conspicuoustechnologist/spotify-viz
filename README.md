@@ -11,7 +11,7 @@ A Winamp-style spectrum analyzer for Windows. It listens only to Spotify, or pla
 - Classic Winamp bars or stacked LEDs, with more bars as the window grows
 - Themes: Winamp classic, Neon, Conspicuous Technologist, and colors taken from the album art
 - CRT mode, a synthwave grid, code rain, and an adjustable see-through mode
-- Shows the artist, title and album, with the album cover and an LED timer. Click the timer to switch between time played and time left.
+- Shows the artist, title and album, with the album cover and an LED timer. Hover over the cover to see it bigger. Click the timer to switch between time played and time left.
 - Plays MP3, WMA, M4A, AAC, FLAC, WAV and OGG files from a simple playlist
 - Ignores every other app, so notifications and browser tabs don't move the bars
 - Remembers your settings and your playlist

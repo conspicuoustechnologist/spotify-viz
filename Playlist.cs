@@ -36,13 +36,6 @@ class PlaylistForm : Form {
     int grabTop, grabY, polled = Environment.TickCount;
     double position, length, wanted;   // wanted = where the slider is being dragged to, 0..1
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)] struct Blend { public byte Op, Flags, Alpha, Format; }
-    [DllImport("user32.dll")] static extern bool UpdateLayeredWindow(IntPtr h, IntPtr dst, IntPtr at, ref Size size, IntPtr src, ref Point from, int key, ref Blend blend, int flags);
-    [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
-    [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
-    [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr o);
-    [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr o);
-
     public PlaylistForm(VizForm viz, Player player, Settings set, Action<string[]> add, Action<int> play, Func<Keys, bool> command) {
         this.viz = viz; this.player = player; this.set = set; this.play = play; this.command = command;
         Text = "Playlist";
@@ -437,11 +430,78 @@ class PlaylistForm : Form {
                     FillRound(g, Rgb(hover == Zone.Scroll || held == Zone.Scroll ? theme.Accent : theme.Accent2, Math.Max(back, .5)), Thumb, BarWidth);
                 }
             }
-            IntPtr dc = CreateCompatibleDC(IntPtr.Zero), image = bmp.GetHbitmap(Color.FromArgb(0)), old = SelectObject(dc, image);
-            var size = new Size(w, h); var from = Point.Empty;
-            var blend = new Blend { Alpha = 255, Format = 1 };
-            UpdateLayeredWindow(Handle, IntPtr.Zero, IntPtr.Zero, ref size, dc, ref from, 0, ref blend, 2);
-            SelectObject(dc, old); DeleteObject(image); DeleteDC(dc);
+            Layered.Paint(this, bmp);
+        }
+    }
+}
+
+// Puts a bitmap on a window with per-pixel transparency. The window needs the layered style (0x80000).
+static class Layered {
+    [StructLayout(LayoutKind.Sequential, Pack = 1)] struct Blend { public byte Op, Flags, Alpha, Format; }
+    [DllImport("user32.dll")] static extern bool UpdateLayeredWindow(IntPtr h, IntPtr dst, IntPtr at, ref Size size, IntPtr src, ref Point from, int key, ref Blend blend, int flags);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+    [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+    [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr o);
+    [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr o);
+
+    public static void Paint(Form form, Bitmap bmp) {
+        IntPtr dc = CreateCompatibleDC(IntPtr.Zero), image = bmp.GetHbitmap(Color.FromArgb(0)), old = SelectObject(dc, image);
+        var size = bmp.Size; var from = Point.Empty;
+        var blend = new Blend { Alpha = 255, Format = 1 };
+        UpdateLayeredWindow(form.Handle, IntPtr.Zero, IntPtr.Zero, ref size, dc, ref from, 0, ref blend, 2);
+        SelectObject(dc, old); DeleteObject(image); DeleteDC(dc);
+    }
+}
+
+// The big album art that shows while the mouse is on the small one. Clicks go straight through it.
+class CoverPopup : Form {
+    const int Border = 3;
+    byte[] drawn;
+    int drawnColor;
+
+    public CoverPopup() {
+        Text = "Album art";
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.Manual;
+    }
+    protected override bool ShowWithoutActivation { get { return true; } }
+    protected override CreateParams CreateParams {
+        get { var p = base.CreateParams; p.ExStyle |= 0x080800A0; return p; }   // layered, tool window, click-through, never takes focus
+    }
+    protected override void OnPaintBackground(PaintEventArgs e) { }
+    protected override void OnPaint(PaintEventArgs e) { }
+
+    // small = where the little cover is on the screen. Sits above it, or below if there's no room.
+    public void ShowFor(Form owner, Rectangle small, byte[] art, int color) {
+        var screen = Screen.FromControl(owner).Bounds;
+        int size = screen.Height * 3 / 10;
+        int x = Math.Max(screen.Left, Math.Min(screen.Right - size, small.Left + small.Width / 2 - size / 2));
+        int y = small.Top - size - 4 >= screen.Top ? small.Top - size - 4 : Math.Min(small.Bottom + 4, screen.Bottom - size);
+        var spot = new Rectangle(x, y, size, size);
+        if (Visible && Bounds == spot && drawn == art && drawnColor == color) return;
+        Bounds = spot;
+        if (!Visible) Show(owner);
+        drawn = art; drawnColor = color;
+        using (var bmp = new Bitmap(size, size, PixelFormat.Format32bppPArgb)) {
+            using (var g = Graphics.FromImage(bmp)) {
+                g.Clear(Color.FromArgb(255, color >> 16 & 255, color >> 8 & 255, color & 255));
+                DrawArt(g, art, new Rectangle(Border, Border, size - Border * 2, size - Border * 2));
+            }
+            Layered.Paint(this, bmp);
+        }
+    }
+
+    // Draws a cover cropped to a square.
+    public static void DrawArt(Graphics g, byte[] art, Rectangle to) {
+        using (var ms = new MemoryStream(art))
+        using (var full = new Bitmap(ms))
+        using (var wrap = new ImageAttributes()) {
+            int side = Math.Min(full.Width, full.Height);
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            wrap.SetWrapMode(WrapMode.TileFlipXY);          // no dark fringe at the edges
+            g.DrawImage(full, to, (full.Width - side) / 2, (full.Height - side) / 2, side, side, GraphicsUnit.Pixel, wrap);
         }
     }
 }

@@ -412,7 +412,10 @@ class VizForm : Form {
     double glitchAt = -1, glitchFrom = -100;   // when the CRT next acts up, and when it last started to
     bool degauss;                     // that one was a degauss, not static
     public int ForceGlitch;           // testing only: every few seconds, 1 = static, 2 = degauss
-    Rectangle plate;                  // the TV's nameplate
+    Rectangle plate, listKey, modeKey;   // the TV's nameplate, its playlist button and its Expert / Novice switch
+    bool keyPressed, modePressed;
+    bool OnKey(Point p) { return Panel > 0 && listKey.Contains(p); }
+    bool OnMode(Point p) { return Panel > 0 && modeKey.Contains(p); }
     int plateFor;
     bool crtForMtv;                   // MTV mode turned CRT on by itself
     double dial;                      // the TV's channel knob, in radians
@@ -583,7 +586,7 @@ class VizForm : Form {
         menu.Opening += delegate {
             status.Text = cap.Status;
             slider.Value = set.Clear;
-            foreach (var item in controls) item.Enabled = player.Files.Count > 0;
+            foreach (var item in controls) item.Enabled = player.Files.Count > 0 || track.Found;
             showList.Checked = playlist.Visible;
             back.Visible = cap.Own;
             amount.Text = "See-through amount: " + set.Clear + "%";
@@ -610,12 +613,13 @@ class VizForm : Form {
             case Keys.Subtract: case Keys.OemMinus: Rescale(-1); return true;
             case Keys.O: OpenFiles(); return true;
             case Keys.P: TogglePlaylist(); return true;
-            case Keys.Space:
+            case Keys.Space: PlayPause(); return true;
+            case Keys.Play:                                                // the playlist's own play button
                 if (player.Files.Count == 0) return true;
                 if (cap.Own) player.Toggle(); else { cap.Own = true; player.Resume(); }
                 return true;
             case Keys.Left: case Keys.Right:
-                if (player.Files.Count > 0) { cap.Own = true; player.Skip(key == Keys.Left ? -1 : 1); }
+                Skip(key == Keys.Left ? -1 : 1);
                 return true;
             case Keys.D: if (set.Crt) { degauss = !degauss; glitchFrom = last; } return true;   // see a CRT glitch now: degauss, then static, in turn
             case Keys.F11: ToggleFullScreen(); return true;
@@ -655,6 +659,9 @@ class VizForm : Form {
         if (e.Button != MouseButtons.Left) return;
         pressed = ButtonAt(e.Location);
         if (pressed >= 0) return;
+        keyPressed = OnKey(e.Location);
+        modePressed = OnMode(e.Location);
+        if (keyPressed || modePressed) return;
         timerPressed = TimerBox.Contains(e.Location);
         if (timerPressed) return;
         wordsPressed = OnWords(e.Location);
@@ -662,7 +669,7 @@ class VizForm : Form {
         double now = clock.Elapsed.TotalSeconds;
         if (e.Clicks == 2) {
             // The first click of a double-click isn't a pause. If it already paused, undo that.
-            if (pauseAt < 0 && now - pausedAt < .6) PlayPause();
+            if (pauseAt < 0 && now - pausedAt < .6) { if (cap.Own) player.Toggle(); else track.Toggle(); }
             pauseAt = pausedAt = -10;
             if (Panel > 0 && !new Rectangle(new Point(Bezel, Bezel), Inner).Contains(e.Location)) StandardTv(); else ToggleFullScreen();
             return;
@@ -681,7 +688,38 @@ class VizForm : Form {
         SendMessage(Handle, 0xA1, (IntPtr)2, IntPtr.Zero); // drag as if by the title bar
     }
 
-    void PlayPause() { if (cap.Own) player.Toggle(); else track.Toggle(); }
+    // The song on the display, for the playlist's slider.
+    public double SongAt { get { return cap.Own ? player.Position : track.Time.Now; } }
+    public double SongLength { get { return cap.Own ? player.Length : track.Time.Length; } }
+    public void SeekSong(double seconds) { if (cap.Own) player.Seek(seconds); else track.Seek(seconds); }
+
+    // The playlist's Expert / Novice switch. Off pauses Spotify and hands the display to the playlist.
+    public bool SpotifyOn { get { return !cap.Own; } }
+    public void SwitchSpotify() {
+        bool on = cap.Own;
+        if (on) player.Pause();
+        cap.Own = !on;
+        if (track.Found) track.Play(on);
+    }
+
+    // Skips a song in whichever is playing, by the same rule as PlayPause.
+    void Skip(int by) {
+        if (!(cap.Own && player.Playing) && track.Time.Playing) cap.Own = false;
+        if (!cap.Own && track.Found) { track.Skip(by); return; }
+        if (player.Files.Count == 0) return;
+        cap.Own = true;
+        player.Skip(by);
+    }
+
+    // Pauses whichever is playing. With nothing playing, resumes whatever is on the display.
+    void PlayPause() {
+        if (cap.Own && player.Playing) { player.Toggle(); return; }
+        if (track.Time.Playing) cap.Own = false;                           // Spotify is on, even if a stopped file is on the display
+        if (!cap.Own && track.Found) { track.Toggle(); return; }
+        if (player.Files.Count == 0) return;
+        cap.Own = true;
+        player.Resume();
+    }
 
     protected override void OnMouseUp(MouseEventArgs e) {
         int hit = e.Button == MouseButtons.Left ? ButtonAt(e.Location) : -1;
@@ -691,6 +729,9 @@ class VizForm : Form {
             else Close();
         }
         pressed = -1;
+        if (keyPressed && OnKey(e.Location)) TogglePlaylist();
+        if (modePressed && OnMode(e.Location)) SwitchSpotify();
+        keyPressed = modePressed = false;
         if (timerPressed && TimerBox.Contains(e.Location)) { set.TimeLeft = !set.TimeLeft; set.Save(); }
         timerPressed = false;
         if (wordsPressed && OnWords(e.Location)) wordsGoal = TopRow(wordsGoal + LyricRows);   // on to the next lines
@@ -859,7 +900,7 @@ class VizForm : Form {
             int row = p.Y < Grip ? 0 : p.Y >= ClientSize.Height - Grip ? 2 : 1;
             // The timer sits in the corner, so leave it clickable and keep just a thin edge for resizing.
             bool onTimer = TimerBox.Contains(p) && p.X < ClientSize.Width - 3 && p.Y < ClientSize.Height - 3;
-            if ((row != 1 || col != 1) && ButtonAt(p) < 0 && !onTimer)
+            if ((row != 1 || col != 1) && ButtonAt(p) < 0 && !onTimer && !OnKey(p) && !OnMode(p))
                 m.Result = (IntPtr)new[] { 13, 12, 14, 10, 1, 11, 16, 15, 17 }[row * 3 + col];
         } else if (m.Msg == 0x214) {  // WM_SIZING: snap to whole pixel sizes and keep the shape, except for the TV
             int edge = m.WParam.ToInt32();
@@ -1166,8 +1207,13 @@ class VizForm : Form {
         int room = Chin + Bezel * 5 / 8, h = Math.Max(10, room * 7 / 10), px = Math.Max(7, h * 6 / 10);
         plate.X = Bezel + 2;
         plate.Y = ClientSize.Height - Bezel / 5 - room / 2 - h / 2;
-        if (plateFor == h) return;
-        plateFor = h;
+        listKey = new Rectangle(Bezel + Inner.Width - 2 - h * 2, plate.Y, h * 2, h);
+        bool lit = playlist.Visible, down = lit || keyPressed;
+        int look = h * 4 + (lit ? 1 : 0) + (keyPressed ? 2 : 0) + (SpotifyOn ? 1 << 20 : 0);
+        modeKey = new Rectangle(listKey.X - h / 2 - h * 5, plate.Y, h * 5, h);
+        if (plate.Width > 0 && modeKey.X < plate.X + plate.Width + h / 2) modeKey = Rectangle.Empty;   // no room on a small TV
+        if (plateFor == look) return;
+        plateFor = look;
         const string Name = "SPOTIFY VIZ";
         using (var font = CreditFont(px))
         using (var probe = new Bitmap(1, 1))
@@ -1177,7 +1223,7 @@ class VizForm : Form {
             float gap = px * .14f, wide = -gap;                            // letters set a little apart
             foreach (char c in Name) wide += pg.MeasureString(c.ToString(), font, 999, fmt).Width + gap;
             int w = (int)Math.Ceiling(wide) + h * 5 / 2;
-            var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+            var bmp = new Bitmap(Math.Max(w, h * 5), h * 3, PixelFormat.Format32bppArgb);   // nameplate, then the button, then the switch
             using (var g = Graphics.FromImage(bmp))
             using (var gloss = new System.Drawing.Drawing2D.LinearGradientBrush(new Rectangle(0, -1, w, h + 2), Color.FromArgb(62, 62, 68), Color.FromArgb(10, 10, 12), 90f))
             using (var light = new Pen(Color.FromArgb(235, 236, 240)))
@@ -1202,6 +1248,38 @@ class VizForm : Form {
                     using (var ink = new SolidBrush(Color.FromArgb(255, Color.FromArgb(Rainbow[spot++ * Rainbow.Length / Name.Length])))) g.DrawString(c.ToString(), font, ink, x, y, fmt);
                     x += pg.MeasureString(c.ToString(), font, 999, fmt).Width + gap;
                 }
+                // The playlist button: a push key that stays in, and lights up, while the playlist shows.
+                int kw = listKey.Width, rim = Math.Max(1, h / 14), nudge = down ? rim : 0;
+                g.TranslateTransform(0, h);
+                using (var face = new System.Drawing.Drawing2D.LinearGradientBrush(new Rectangle(0, -1, kw, h + 2), down ? Color.FromArgb(18, 18, 20) : Color.FromArgb(78, 78, 84), down ? Color.FromArgb(44, 44, 48) : Color.FromArgb(24, 24, 27), 90f))
+                    g.FillRectangle(face, 0, 0, kw, h);
+                for (int n = 0; n < rim; n++) {
+                    var a = down ? shade : light; var b = down ? light : shade;
+                    g.DrawLine(a, n, n, kw - 1 - n, n); g.DrawLine(a, n, n, n, h - 1 - n);
+                    g.DrawLine(b, n, h - 1 - n, kw - 1 - n, h - 1 - n); g.DrawLine(b, kw - 1 - n, n, kw - 1 - n, h - 1 - n);
+                }
+                using (var ink = new SolidBrush(lit ? Color.FromArgb(255, 150, 40) : Color.FromArgb(205, 206, 210))) {   // three lines of a list
+                    int step = Math.Max(2, h / 5), thick = Math.Max(1, h / 11), left = kw / 4 + nudge, first = (h - step * 2 - thick) / 2 + nudge;
+                    for (int n = 0; n < 3; n++) {
+                        g.FillRectangle(ink, left, first + n * step, thick, thick);
+                        g.FillRectangle(ink, left + thick * 2, first + n * step, kw / 2 - thick * 2, thick);
+                    }
+                }
+                // The Expert / Novice switch: a lever that points up for Expert, next to the word.
+                g.TranslateTransform(0, h);
+                int mw = h * 5;
+                using (var face = new System.Drawing.Drawing2D.LinearGradientBrush(new Rectangle(0, -1, mw, h + 2), Color.FromArgb(62, 62, 68), Color.FromArgb(10, 10, 12), 90f)) g.FillRectangle(face, 0, 0, mw, h);
+                for (int n = 0; n < rim; n++) {
+                    g.DrawLine(light, n, n, mw - 1 - n, n); g.DrawLine(light, n, n, n, h - 1 - n);
+                    g.DrawLine(shade, n, h - 1 - n, mw - 1 - n, h - 1 - n); g.DrawLine(shade, mw - 1 - n, n, mw - 1 - n, h - 1 - n);
+                }
+                float slot = h * .4f, tall = h - rim * 2 - 2, sx = h * .45f, sy = rim + 1, half = tall * .58f;
+                using (var hole = new SolidBrush(Color.FromArgb(3, 3, 3))) g.FillRectangle(hole, sx, sy, slot, tall);
+                using (var metal = new System.Drawing.Drawing2D.LinearGradientBrush(new RectangleF(sx - 1, 0, slot + 2, h), Color.FromArgb(245, 246, 248), Color.FromArgb(110, 112, 116), 0f))
+                    g.FillRectangle(metal, sx + 1, SpotifyOn ? sy : sy + tall - half, slot - 2, half);
+                using (var ink = new SolidBrush(SpotifyOn ? Color.FromArgb(255, 150, 40) : Color.FromArgb(160, 161, 166)))
+                using (var mid = new StringFormat(fmt) { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                    g.DrawString(SpotifyOn ? "EXPERT" : "NOVICE", font, ink, new RectangleF(sx + slot, 0, mw - sx - slot, h + 1), mid);
             }
             plate.Width = w; plate.Height = h;
             SetTexture(badgeTex, bmp);
@@ -1394,7 +1472,7 @@ class VizForm : Form {
         finish.Set("uBack", Back);
         finish.Set("uDegauss", Degauss); finish.Set("uStatic", Static); finish.Set("uSeed", (double)dice.Next(1000));
         if (Panel > 0) DrawPlate();
-        finish.Tex("uBadge", 3, badgeTex.Id); finish.Set("uPlate", plate.X, plate.Y, plate.Width, plate.Height); finish.Set("uChin", (double)Chin);
+        finish.Tex("uBadge", 3, badgeTex.Id); finish.Set("uPlate", plate.X, plate.Y, plate.Width, plate.Height); finish.Set("uKey", listKey.X, listKey.Y, listKey.Width, listKey.Height); finish.Set("uSwitch", modeKey.X, modeKey.Y, modeKey.Width, modeKey.Height); finish.Set("uChin", (double)Chin);
         finish.Set("uPanel", (double)Panel); finish.Set("uDial", dial);
         bool framed = !fullScreen;
         finish.Set("uRound", !framed ? 0.0 : set.Crt ? Bezel * 1.1 : Math.Min(12.0, 3 + block * 1.5));
@@ -1451,10 +1529,10 @@ class VizForm : Form {
             bmp.Save(png, ImageFormat.Png);
         }
         System.IO.File.WriteAllText(png + ".txt", string.Format(
-            "{0} tallest={1:0.00} bars={2} grid={3}x{4} block={5} frame={6:0.0}ms glerror={7} title={8} art={9} heard={11:0.0}s timer=[{12}] cover={13} lyrics={14} rows={15} top={26} static={27:0.00} degauss={28:0.00} panel={24} dial={25:0.00} fade={23:0.00} words={16} drawn={17} credits={18} label=[{22}] show={19:0.00} tile={20},{21:0.000} {10}\r\n",
+            "{0} tallest={1:0.00} bars={2} grid={3}x{4} block={5} frame={6:0.0}ms glerror={7} title={8} art={9} heard={11:0.0}s timer=[{12}] cover={13} lyrics={14} rows={15} top={26} static={27:0.00} degauss={28:0.00} key={29} mode={30} panel={24} dial={25:0.00} fade={23:0.00} words={16} drawn={17} credits={18} label=[{22}] show={19:0.00} tile={20},{21:0.000} {10}\r\n",
             cap.Status, max, bars.Length, gridW, gridH, block, ms, GL.glGetError(), Now.Text.Length,
             Now.ArtColors == null ? "none" : string.Join(",", Array.ConvertAll(Now.ArtColors, c => c.ToString("X6"))), track.Error, heard, timer, artW > 0 ? coverPx : 0,
-            finder.State, wordRows, words, (drawnWords ?? "").GetHashCode(), credits, creditShow, tileX, tileOut ? tileY - last % 3600 * GridSpeed : -1, labels.Found, wordsShow * lineShow, Panel, dial, wordsTop, Static, Degauss));
+            finder.State, wordRows, words, (drawnWords ?? "").GetHashCode(), credits, creditShow, tileX, tileOut ? tileY - last % 3600 * GridSpeed : -1, labels.Found, wordsShow * lineShow, Panel, dial, wordsTop, Static, Degauss, listKey, modeKey));
     }
 
     protected override void OnHandleDestroyed(EventArgs e) {

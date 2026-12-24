@@ -10,8 +10,8 @@ using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 class PlaylistForm : Form {
-    enum Zone { None, Previous, Play, Next, Open, Close, Seek, Scroll, List }
-    static readonly string[] Tips = { "", "Previous", "Play / pause", "Next", "Open files", "Hide playlist", "", "", "" };
+    enum Zone { None, Previous, Play, Next, Open, Spotify, Close, Seek, Scroll, List }
+    static readonly string[] Tips = { "", "Previous", "Play / pause", "Next", "Open files", "Expert: Spotify on. Novice: Spotify off", "Hide playlist", "", "", "" };
     const int Snap = 18;
 
     readonly Player player;
@@ -38,6 +38,7 @@ class PlaylistForm : Form {
     bool moving;
     Point grab;
     int grabTop, grabY, polled = Environment.TickCount;
+    bool wasOn;
     double position, length, wanted;   // wanted = where the slider is being dragged to, 0..1
 
     public PlaylistForm(VizForm viz, Player player, Settings set, Action<string[]> add, Action<int> play, Func<Keys, bool> command) {
@@ -149,8 +150,10 @@ class PlaylistForm : Form {
     int ListTop { get { return ButtonTop + ButtonHeight + pad; } }
     Rectangle ButtonBox(Zone z) {
         int x = z == Zone.Close ? Width - Rim - pad - button : Rim + pad + (z - Zone.Previous) * button;
-        return new Rectangle(x, ButtonTop, button, ButtonHeight);
+        return new Rectangle(x, ButtonTop, z == Zone.Spotify ? button * 2 : button, ButtonHeight);
     }
+    // The Expert / Novice switch is only on the console, and only when there's room for it.
+    bool HasSwitch { get { return console && ButtonBox(Zone.Spotify).Right <= ButtonBox(Zone.Close).X; } }
     int BarWidth { get { return row / 2; } }
     Rectangle ListBox { get { return new Rectangle(Rim + pad, ListTop, Width - Rim * 2 - pad * 3 - BarWidth, Height - ListTop - pad - Front); } }
     Rectangle ScrollBox { get { return new Rectangle(Width - Rim - pad - BarWidth, ListTop, BarWidth, Height - ListTop - pad - Front); } }
@@ -165,7 +168,7 @@ class PlaylistForm : Form {
     }
 
     Zone At(Point p) {
-        for (var z = Zone.Previous; z <= Zone.Close; z++) if (ButtonBox(z).Contains(p)) return z;
+        for (var z = Zone.Previous; z <= Zone.Close; z++) if ((z != Zone.Spotify || HasSwitch) && ButtonBox(z).Contains(p)) return z;
         return SeekBox.Contains(p) ? Zone.Seek : ScrollBox.Contains(p) && MaxTop > 0 ? Zone.Scroll : ListBox.Contains(p) ? Zone.List : Zone.None;
     }
 
@@ -251,13 +254,14 @@ class PlaylistForm : Form {
             else if (row >= 0 && pickOnRelease) Select(row);
             return;
         }
-        if (was == Zone.Seek) { player.Seek(wanted * length); position = wanted * length; polled = Environment.TickCount + 200; return; }
+        if (was == Zone.Seek) { viz.SeekSong(wanted * length); position = wanted * length; polled = Environment.TickCount + 200; return; }
         if (was != At(e.Location)) return;
         switch (was) {
             case Zone.Previous: command(Keys.Left); break;
-            case Zone.Play: command(Keys.Space); break;
+            case Zone.Play: command(Keys.Play); break;
             case Zone.Next: command(Keys.Right); break;
             case Zone.Open: command(Keys.O); break;
+            case Zone.Spotify: viz.SwitchSpotify(); break;
             case Zone.Close: Hide(); break;
         }
     }
@@ -323,10 +327,11 @@ class PlaylistForm : Form {
         if (t != theme || opacity != back) { theme = t; back = opacity; dirty = true; }
         if (Environment.TickCount - polled >= 100) {
             polled = Environment.TickCount;
-            double p = player.Position, n = player.Length;
+            double p = viz.SongAt, n = viz.SongLength, own = player.Length;
             if ((int)p != (int)position || n != length || Fill(p, n) != Fill(position, length)) dirty = true;
             position = p; length = n;
-            if (n > 0 && player.Index >= 0 && lengths.Learn(player.Files[player.Index], n)) dirty = true;   // the player knows best
+            if (wasOn != viz.SpotifyOn) { wasOn = !wasOn; dirty = true; }
+            if (own > 0 && player.Index >= 0 && lengths.Learn(player.Files[player.Index], own)) dirty = true;   // the player knows best
             if (lengths.Fresh) { lengths.Fresh = false; dirty = true; }
             string text = "Playlist: song " + (player.Index + 1) + " of " + player.Files.Count + (picked.Count > 1 ? " (" + picked.Count + " selected)" : "") + ", " + (player.Playing ? "playing " : "stopped ") + Clock(position) + " of " + Clock(length);
             if (Text != text) Text = text;
@@ -367,8 +372,15 @@ class PlaylistForm : Form {
 
     void DrawIcon(Graphics g, Zone z) {
         var b = ButtonBox(z);
-        if (console) { DrawSwitch(g, z, new RectangleF(b.X, b.Y, b.Width, button)); b.Y += button; b.Height = button; }
+        if (console) { DrawSwitch(g, z, new RectangleF(b.X + (b.Width - button) / 2, b.Y, button, button)); b.Y += button; b.Height = button; }
         if (hover == z) FillRound(g, Rgb(Theme.Mix(theme.Back, theme.Accent2, .5), Math.Max(back, .5)), b, pad);
+        if (z == Zone.Spotify) {
+            using (var small = new Font("Tahoma", row * .5f, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (var mid = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
+            using (var ink = new SolidBrush(Rgb(hover == z ? theme.Peak : viz.SpotifyOn ? Orange : 0x9A9A9E, 1)))
+                g.DrawString(viz.SpotifyOn ? "EXPERT" : "NOVICE", small, ink, b, mid);
+            return;
+        }
         float x = b.X + b.Width / 2f, y = b.Y + b.Height / 2f, s = button * .22f;
         for (int pass = back < 1 ? 0 : 1; pass < 2; pass++) {
             var c = pass == 0 ? Rgb(0, .7 * (1 - back)) : Rgb(hover == z ? theme.Peak : console ? Orange : theme.Accent, 1);
@@ -395,7 +407,7 @@ class PlaylistForm : Form {
 
     // A metal flip switch in a dark slot. Play stays down while music plays, the others only while they're pressed.
     void DrawSwitch(Graphics g, Zone z, RectangleF b) {
-        bool down = z == Zone.Play && player.Playing || held == z;
+        bool down = z == Zone.Spotify ? !viz.SpotifyOn : z == Zone.Play && player.Playing || held == z;
         double solid = Math.Max(back, .6);                                 // still easy to find when see-through
         float w = b.Width * .34f, h = b.Height * .92f, x = b.X + (b.Width - w) / 2, y = b.Y + (b.Height - h) / 2;
         FillRound(g, Rgb(0x050505, solid), new RectangleF(x, y, w, h), w);
@@ -497,12 +509,13 @@ class PlaylistForm : Form {
                     FillRound(g, Rgb(theme.Peak, 1), new RectangleF(x - kw / 2, box.Y + (box.Height - kh) / 2, kw, kh), kw / 2);
                 }
 
-                for (var z = Zone.Previous; z <= Zone.Close; z++) DrawIcon(g, z);
+                for (var z = Zone.Previous; z <= Zone.Close; z++) if (z != Zone.Spotify || HasSwitch) DrawIcon(g, z);
+                int used = ButtonBox(HasSwitch ? Zone.Spotify : Zone.Open).Right;
                 string time = Clock(at * length) + " / " + Clock(length);
-                float room = ButtonBox(Zone.Close).X - ButtonBox(Zone.Open).Right - pad;
+                float room = ButtonBox(Zone.Close).X - used - pad;
                 if (length > 0 && g.MeasureString(time, Font).Width <= room)
                     using (var right = new StringFormat(left) { Alignment = StringAlignment.Far })
-                        Write(g, time, new RectangleF(ButtonBox(Zone.Open).Right, ButtonTop, room, ButtonHeight), theme.Accent, right);
+                        Write(g, time, new RectangleF(used, ButtonTop, room, ButtonHeight), theme.Accent, right);
 
                 var list = ListBox;
                 if (player.Files.Count == 0) Write(g, "Drop music here", new RectangleF(list.X, list.Y, list.Width, row), theme.Accent, left);

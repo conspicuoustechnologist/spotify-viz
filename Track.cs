@@ -26,6 +26,7 @@ class TrackWatcher {
     public volatile Timing Time = new Timing();
     public volatile TrackInfo Current = new TrackInfo();
     public volatile string Error = "";
+    public volatile bool Found;                // Spotify is open and has shown up in the Windows media controls
 
     public TrackWatcher() {
         var t = new Thread(Loop);
@@ -58,15 +59,38 @@ class TrackWatcher {
         return spotify;
     }
 
-    // Pauses or resumes Spotify, the same way the play key on a keyboard does.
-    public void Toggle() {
+    // These control Spotify the same way the media keys on a keyboard do.
+    public void Toggle() { Ask(s => s.TryTogglePlayPauseAsync()); }
+    public void Skip(int by) { Ask(s => by < 0 ? s.TrySkipPreviousAsync() : s.TrySkipNextAsync()); }
+    public void Seek(double seconds) {
+        var t = Time;
+        Time = new Timing { At = seconds, Length = t.Length, When = DateTimeOffset.UtcNow, Playing = t.Playing };   // show it before Spotify answers
+        Ask(s => {
+            soughtStamp = s.GetTimelineProperties().LastUpdatedTime;
+            sought = new Timing { At = seconds, Length = t.Length, When = DateTimeOffset.UtcNow, Playing = t.Playing };
+            return s.TryChangePlaybackPositionAsync((long)(seconds * TimeSpan.TicksPerSecond));
+        });
+    }
+
+    // Turns Spotify's playback on or off, whatever it was doing.
+    public void Play(bool on) {
+        var t = Time;
+        Time = new Timing { At = t.Now, Length = t.Length, When = DateTimeOffset.UtcNow, Playing = on };
+        Ask(s => on ? s.TryPlayAsync() : s.TryPauseAsync());
+    }
+
+    // Where we last moved the song to. Spotify can take a while to report it, so this counts until its next report.
+    volatile Timing sought;
+    DateTimeOffset soughtStamp;
+
+    void Ask(Func<GlobalSystemMediaTransportControlsSession, IAsyncOperation<bool>> what) {
         ThreadPool.QueueUserWorkItem(delegate {
             try {
                 var spotify = Spotify(Wait(GlobalSystemMediaTransportControlsSessionManager.RequestAsync()));
                 if (spotify == null) return;
-                Wait(spotify.TryTogglePlayPauseAsync());
+                Wait(what(spotify));
                 Thread.Sleep(200);
-                wake.Set();                                                // so the timer and lyrics stop right away too
+                wake.Set();                                                // so the timer and lyrics catch up right away
             } catch (Exception e) { Error = e.Message; }
         });
     }
@@ -77,11 +101,18 @@ class TrackWatcher {
         int artTries = 0;
         while (true) {
             var spotify = Spotify(manager);
+            Found = spotify != null;
             if (spotify == null) { Current = new TrackInfo(); Time = new Timing(); shown = null; }
             else {
                 var line = spotify.GetTimelineProperties();
                 Time = new Timing { At = line.Position.TotalSeconds, Length = line.EndTime.TotalSeconds, When = line.LastUpdatedTime,
                     Playing = spotify.GetPlaybackInfo().PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing };
+                var mine = sought;
+                if (mine != null && line.LastUpdatedTime == soughtStamp) {
+                    var kept = new Timing { At = mine.Now, Length = Time.Length, When = DateTimeOffset.UtcNow, Playing = Time.Playing };
+                    Time = kept;
+                    if (sought == mine) sought = kept;
+                } else if (mine != null) sought = null;
                 var m = Wait(spotify.TryGetMediaPropertiesAsync());
                 string text = Join(m.Artist, m.Title, m.AlbumTitle);
                 // Artwork often arrives a moment after the title, so look again a few times.

@@ -290,7 +290,7 @@ void main(){
     // Adds glow, the CRT tube effect, and the window's edge.
     public const string Finish = @"#version 330
 uniform sampler2D uScene, uEmit, uButtons, uBadge;
-uniform vec4 uPlate;                 // the nameplate on the TV: position and size in pixels
+uniform vec4 uPlate, uKey, uSwitch;  // the nameplate, the playlist button and the Expert / Novice switch on the TV: position and size in pixels
 uniform float uChin;                 // extra height below the TV's screen
 uniform vec4 uBtn;                   // window buttons: position and size in pixels
 uniform float uBtnPx, uBtnShow;
@@ -420,9 +420,13 @@ void main(){
             plate += vec3(.55,.03,.02)*exp(-max(length(led)-bulb,0.)/(bulb*1.4))*step(bulb,length(led));
             plate += .10*step(-max(1.,uBezel*.07),d)*sign(-at.x*size.y-at.y*size.x);                   // edge catching the light
             plastic = mix(plastic*(1.-.5*exp(-max(d,0.)/2.)), max(plate,0.), clamp(.5-d,0.,1.));
-            vec2 n = floor(tl-uPlate.xy);
-            plastic *= 1.-.45*exp(-max(box(tl-uPlate.xy-uPlate.zw*.5-vec2(1,1.5), uPlate.zw, 2.),0.)/1.5);   // its shadow
-            if (all(greaterThanEqual(n,vec2(0))) && all(lessThan(n,uPlate.zw))) { vec4 t = texelFetch(uBadge, ivec2(n), 0); plastic = mix(plastic, t.rgb, t.a); }
+            for (int i = 0; i < 3; i++) {
+                vec4 q = i==0 ? uPlate : i==1 ? uKey : uSwitch;
+                if (q.z<1.) continue;
+                vec2 n = floor(tl-q.xy);
+                plastic *= 1.-.45*exp(-max(box(tl-q.xy-q.zw*.5-vec2(1,1.5), q.zw, 2.),0.)/1.5);   // its shadow
+                if (all(greaterThanEqual(n,vec2(0))) && all(lessThan(n,q.zw))) { vec4 t = texelFetch(uBadge, ivec2(n)+ivec2(0,i*int(uPlate.w)), 0); plastic = mix(plastic, t.rgb, t.a); }
+            }
         }
         float k = clamp(glass+.5, 0., 1.);
         col = mix(col, plastic, k); a = mix(a, 1., k);

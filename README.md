@@ -36,7 +36,9 @@ Run `SpotifyViz.exe` and play something. There is nothing to install. The app is
 
 Drop files or a folder on the window, or right-click and pick "Open files" or "Open folder". That starts a new list. Drop onto the playlist window to add to the list instead. Double-click a song to play it, and press `Delete` to take songs off the list (the files stay where they are). Use `Ctrl` or `Shift` to select several, and drag them to change the order. "Back to Spotify" in the right-click menu switches back.
 
-The list shows how long each song is. In CRT mode it looks like an old game console, with flip switches and a wooden front. The playlist sticks to the visualizer and uses the same theme and see-through setting. It has its own size, so drag its edges to resize it. Drag it away by the empty space at the top to make it float, and drag it back to the top or bottom edge to attach it again. Drag the slider to move around in the song.
+The list shows how long each song is. In CRT mode it looks like an old game console, with flip switches and a wooden front. The playlist sticks to the visualizer and uses the same theme and see-through setting. It has its own size, so drag its edges to resize it. Drag it away by the empty space at the top to make it float, and drag it back to the top or bottom edge to attach it again. Drag the slider to move around in the song, in Spotify too.
+
+In CRT mode the playlist has an Expert / Novice switch, and the TV in MTV mode has one too. It turns Spotify on and off. Expert plays Spotify. Novice pauses it and goes back to your own playlist.
 
 ## Karaoke mode
 
@@ -46,7 +48,7 @@ While it's on, each song's artist and title are sent to that site to find them. 
 
 ## MTV mode
 
-Press `M` to turn it on or off. The window becomes an old TV set, and CRT mode comes on with it. Full screen doesn't show the TV. Drag its edges to make it any shape you like, and double-click the TV's body to go back to the standard size. A few seconds of credits show in the lower left at the start of each song.
+Press `M` to turn it on or off. The window becomes an old TV set, and CRT mode comes on with it. Full screen doesn't show the TV. Drag its edges to make it any shape you like, and double-click the TV's body to go back to the standard size. The button below the screen shows and hides the playlist. A few seconds of credits show in the lower left at the start of each song.
 
 The record label comes from your file's tags if it's there. Otherwise the artist and album are sent to [MusicBrainz](https://musicbrainz.org), a free music database, to look it up. Some albums came out on more than one label, so it may not always pick the one you expect, and the site is sometimes too busy to answer. The answers are kept in `%APPDATA%\SpotifyViz\labels`.
 
@@ -57,7 +59,7 @@ The record label comes from your file's tags if it's there. Otherwise the artist
 - Right-click for the full menu, including the theme picker and the see-through slider.
 - `O` open files
 - `P` show or hide the playlist
-- `Space` play or pause your own music, `Left` and `Right` for previous and next
+- `Space` play or pause, in Spotify too. `Left` and `Right` go to the previous and next song.
 - `T` next theme
 - `B` LED style
 - `N` song title

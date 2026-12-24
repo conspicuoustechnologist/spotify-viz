@@ -136,7 +136,7 @@ class LyricFinder {
     public static string Fetch(string address) {
         ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;   // TLS 1.2, which .NET 4 doesn't turn on by itself
         var ask = (HttpWebRequest)WebRequest.Create(address);
-        ask.UserAgent = "SpotifyViz/1.3.3";
+        ask.UserAgent = "SpotifyViz/1.3.4";
         ask.Timeout = ask.ReadWriteTimeout = 15000;
         ask.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
         using (var reply = ask.GetResponse())
